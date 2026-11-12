@@ -1,0 +1,27 @@
+# Exact competition CatBoost baseline (baseline/catboost_baseline.py): YetiRank on GPU, full train.
+# YetiRank on CPU is ~2 s/tree per 0.5M rows, so locally use baseline_dev.yml instead.
+experiment: catboost
+data: workspace/config/data/full.yml
+feature_groups: [raw, user_item_embedding]
+model:
+  name: catboost
+  params:
+    objective: YetiRank
+    boosting_type: Plain
+    max_ctr_complexity: 1
+    eval_metric: "NDCG:top=30;type=Base"
+    learning_rate: 0.4
+    # leaf_estimation_iterations: left to CatBoost (depends on num_trees and loss) to match the original baseline
+    num_trees: 2000
+    l2_leaf_reg: 5
+    nan_mode: Min
+    random_state: 666
+    task_type: GPU
+    devices: "0"
+    gpu_ram_part: 0.8
+    thread_count: 8
+    allow_writing_files: false
+  fit_params:
+    verbose: 100
+    use_best_model: true
+    early_stopping_rounds: 50

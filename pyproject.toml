@@ -1,0 +1,8 @@
+# Tool configuration only; the code is not installed as a package (dependencies live in requirements.txt).
+[tool.pytest.ini_options]
+pythonpath = ["workspace/src"]
+testpaths = ["workspace/tests"]
+
+[tool.ruff]
+line-length = 120
+src = ["workspace/src"]

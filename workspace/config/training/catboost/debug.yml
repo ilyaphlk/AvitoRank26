@@ -1,0 +1,20 @@
+# Fast end-to-end check of the pipeline (one partition per split).
+experiment: debug
+data: workspace/config/data/debug.yml
+feature_groups: [raw, user_item_embedding]
+log_every: 5
+model:
+  name: catboost
+  params:
+    objective: QuerySoftMax
+    eval_metric: "NDCG:top=30;type=Base"
+    learning_rate: 0.4
+    leaf_estimation_iterations: 1  # explicit: CatBoost's default depends on num_trees (1 at 100 trees, 100 at 2000)
+    num_trees: 20
+    metric_period: 5
+    random_state: 666
+    task_type: CPU
+    thread_count: 4
+    allow_writing_files: false
+  fit_params:
+    verbose: 5
