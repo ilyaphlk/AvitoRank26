@@ -1,0 +1,18 @@
+# Neural ranker diagnostic (current settings): 4 train partitions, 2 epochs.
+experiment: nn_diag
+data: workspace/config/data/dev4.yml
+history_length: 64
+model:
+  width: 64
+  heads: 4
+  history_layers: 1
+  candidate_layers: 1
+  dropout: 0.1
+training:
+  epochs: 2
+  batch_size: 64
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  threads: 2  # faster than 4 on this machine (benchmark)
+  seed: 0
+  log_every: 1  # every batch

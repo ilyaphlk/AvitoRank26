@@ -1,0 +1,24 @@
+# Neural ranker v2 = dev.yml + input scaling fix, explicit similarity inputs, one-cycle LR (peak 3e-3);
+# best of diagnostics A-D (diag_*.yml). 25 train partitions, 4 epochs.
+experiment: nn
+data: workspace/config/data/dev.yml
+history_length: 64
+model:
+  width: 64
+  heads: 4
+  history_layers: 1
+  candidate_layers: 1
+  dropout: 0.1
+  input_scale: 0.0442  # sqrt(128)/256: unit vectors x sqrt(d), component std ~1
+  embedding_init_std: 0.02
+  similarity_features: true
+training:
+  epochs: 4
+  batch_size: 64
+  learning_rate: 0.003
+  schedule: onecycle
+  warmup_fraction: 0.05
+  weight_decay: 0.0001
+  threads: 2  # faster than 4 on this machine (benchmark)
+  seed: 0
+  log_every: 1  # every batch

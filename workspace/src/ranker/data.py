@@ -39,7 +39,7 @@ def item_embeddings(split: SplitConfig) -> np.memmap:
 def read_feeds(path: Path) -> pl.DataFrame:
     """One row per feed with the columns needed to build candidate rows and history features."""
     available = pl.read_parquet_schema(path)
-    wanted = ["feed_id", "timestamp", "user_embedding", *CANDIDATE_COLUMNS, *LABEL_COLUMNS, *HISTORY_COLUMNS]
+    wanted = ["feed_id", "timestamp", "user_id", "user_embedding", *CANDIDATE_COLUMNS, *LABEL_COLUMNS, *HISTORY_COLUMNS]
     return pl.read_parquet(path, columns=[c for c in wanted if c in available])
 
 

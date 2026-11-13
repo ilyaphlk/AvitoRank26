@@ -8,7 +8,7 @@ import polars as pl
 import pytest
 
 from ranker.config import CountersConfig
-from ranker.counters import DAY, WINDOWS, build_tables, counter_features, load_tables
+from ranker.counters import DAY, WINDOWS, build_tables, counter_features, load_tables, user_past_features
 from ranker.data import explode_candidates
 
 LAG, ALPHA = 2, 5.0
@@ -22,7 +22,7 @@ def make_feeds(rng, n_feeds, days, first_feed_id, with_pos):
         row = {
             "feed_id": first_feed_id + i,
             "timestamp": int(rng.choice(days)) * DAY + int(rng.integers(0, DAY)),
-            "user_id": int(rng.integers(1, 20)),
+            "user_id": int(rng.integers(0, 20)),  # 0 = unknown user
             "item_id": rng.integers(1, 15, m).tolist(),
             "category_id": [0] * m,  # set below from the item
             "target": (rng.random(m) < 0.3).astype(int).tolist(),
@@ -135,3 +135,35 @@ def test_tables_from_other_sources_are_rejected(setup):
                            items=config.items)
     with pytest.raises(ValueError, match="other sources"):
         load_tables(other)
+
+
+def test_user_past_features_match_reference(setup):
+    train, val, config = setup
+    labelled = [(f["user_id"], f["timestamp"] // DAY, c, t) for frame in (train, val) for f in frame.iter_rows(named=True)
+                for c, t in zip(f["category_id"], f["target"])]
+    tables = load_tables(config)
+    for feeds in (train, val):
+        candidates = explode_candidates(feeds)
+        result = user_past_features(feeds, candidates, tables)
+        assert result.select("feed_id", "item_id").equals(candidates.select("feed_id", "item_id"))
+        i, checked = 0, 0
+        for f in feeds.iter_rows(named=True):
+            cutoff = f["timestamp"] // DAY - LAG
+            past = [e for e in labelled if e[0] == f["user_id"] and e[1] <= cutoff] if f["user_id"] else []
+            for cat in f["category_id"]:
+                same = [e for e in past if e[2] == cat]
+                pos, cat_pos = sum(e[3] for e in past), sum(e[3] for e in same)
+                rate = pos / len(past) if past else np.nan
+                expected = {
+                    "up_log_user_shows": math.log1p(len(past)) if past else np.nan,
+                    "up_user_rate": rate,
+                    "up_cat_shows_share": len(same) / len(past) if past else np.nan,
+                    "up_cat_pos_share": cat_pos / pos if pos else np.nan,
+                    "up_cat_rate": (cat_pos + ALPHA * rate) / (len(same) + ALPHA) if past else np.nan,
+                }
+                for name, value in expected.items():
+                    actual = result[name][i]
+                    assert (np.isnan(actual) if np.isnan(value) else actual == pytest.approx(value, rel=1e-4)), (i, name)
+                checked += bool(past)
+                i += 1
+        assert checked > 20  # the reference is not vacuous: many rows have a past

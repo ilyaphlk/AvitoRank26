@@ -1,0 +1,19 @@
+# Neural ranker on the dev data (25 train partitions, dev val): candidates attend over the newest 64 history
+# events, then over each other; listwise softmax loss. Best epoch selected on dev val.
+experiment: nn
+data: workspace/config/data/dev.yml
+history_length: 64
+model:
+  width: 64
+  heads: 4
+  history_layers: 1
+  candidate_layers: 1
+  dropout: 0.1
+training:
+  epochs: 4
+  batch_size: 64
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  threads: 2  # faster than 4 on this machine (benchmark)
+  seed: 0
+  log_every: 1  # every batch

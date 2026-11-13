@@ -23,6 +23,7 @@ from ranker.config import load_train_config, resolve, to_dict
 from ranker.features import build_split, feature_columns
 from ranker.metrics import ndcg
 from ranker.models import MODELS
+from ranker.tracking import start_run
 
 
 def split_stats(prefix: str, data: pl.DataFrame) -> dict:
@@ -66,14 +67,21 @@ def main(config_path: str, data_path: str | None):
     logger.info("Run directory: {}", run_dir)
 
     mlflow.set_experiment(config.experiment)
-    with mlflow.start_run(run_name=run_name) as run:
+    with start_run(run_name, config.system_metrics) as run:
         (run_dir / "mlflow_run_id").write_text(run.info.run_id)
         mlflow.log_params(flatten(to_dict(config)))
 
         timings = {}
         features, categorical = feature_columns(config.feature_groups)
         with timed("features", timings):
-            train = build_split(config.data.train, config.feature_groups, config.feature_cache, config.data.counters)
+            train = build_split(
+                config.data.train,
+                config.feature_groups,
+                config.feature_cache,
+                config.data.counters,
+                config.negative_fraction,
+                config.negative_seed,
+            )
             val = build_split(config.data.val, config.feature_groups, config.feature_cache, config.data.counters)
 
         metrics = {**split_stats("train", train), **split_stats("val", val)}

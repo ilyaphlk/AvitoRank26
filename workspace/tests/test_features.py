@@ -54,3 +54,20 @@ def test_cache_round_trip_and_stale_detection(val_split, tmp_path):
     pl.read_parquet(cache_file).reverse().write_parquet(cache_file)  # rows no longer match the partition
     with pytest.raises(ValueError, match="do not match"):
         build_partition(path, groups, embeddings, cache_dir=tmp_path)
+
+
+def test_subsample_negatives_keeps_positives_and_is_deterministic():
+    from ranker.features import subsample_negatives
+
+    rng = np.random.default_rng(0)
+    data = pl.DataFrame(
+        {"feed_id": np.repeat(np.arange(500), 40), "item_id": np.tile(np.arange(40), 500),
+         "target": (rng.random(20_000) < 0.05).astype(np.int8)}
+    )
+    kept = subsample_negatives(data, 0.3, seed=1)
+    assert kept.filter(pl.col("target") == 1).height == data.filter(pl.col("target") == 1).height
+    share = kept.filter(pl.col("target") == 0).height / data.filter(pl.col("target") == 0).height
+    assert 0.27 < share < 0.33
+    assert kept.equals(subsample_negatives(data, 0.3, seed=1))  # same seed, same rows
+    assert not kept.equals(subsample_negatives(data, 0.3, seed=2))
+    assert subsample_negatives(data, 1.0, seed=1).equals(data)

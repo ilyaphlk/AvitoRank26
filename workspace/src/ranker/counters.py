@@ -5,6 +5,8 @@ day-level tables under counters.dir:
     item_day/         item_id, day, shows, positives, expected   (expected = clicks an average item would get
     category_day      category_id, day, shows, positives, expected   at the same positions: COEC denominator)
     item_history_day/ item_id, day, events   (target-like history events, dated by the feed they appear in)
+    user_category_day user_id, category_id, day, shows, positives   (users of the `items` sources; user_id 0 =
+                      unknown user, left out)
 Stage 2 (feature group "counters") gives a row on day d sums over days <= d - lag_days, for several windows.
 The same rule holds for train, val and test rows: no row sees its own day, and val/test see a test-like gap.
 """
@@ -106,7 +108,28 @@ def build_tables(config: CountersConfig, buckets: int = 8) -> None:
         events = history.join(bucket_items, on="item_id", how="semi").group_by("item_id", "day").agg(events=pl.len())
         events.collect(engine="streaming").write_parquet(out / "item_history_day" / f"part-{b:02d}.parquet")
         logger.info("bucket {}/{} done", b + 1, buckets)
+    build_user_table(config)
     (out / "meta.json").write_text(json.dumps({k: getattr(config, k) for k in SOURCE_KEYS}, indent=2) + "\n")
+
+
+def build_user_table(config: CountersConfig) -> None:
+    """Labelled shows and positives per (user, category, day), for the users of the `items` sources only."""
+    out = resolve(config.dir)
+    users = (
+        pl.scan_parquet(files(config.items), extra_columns="ignore")
+        .select("user_id").filter(pl.col("user_id") != 0).unique()
+    )
+    table = (
+        pl.scan_parquet(files(config.labelled), extra_columns="ignore")
+        .select("user_id", pl.col("timestamp").pipe(day_of).alias("day"), "category_id", "target")
+        .join(users, on="user_id", how="semi")
+        .explode("category_id", "target")
+        .group_by("user_id", "category_id", "day")
+        .agg(shows=pl.len(), positives=pl.col("target").cast(pl.Int32).sum())
+        .collect(engine="streaming")
+    )
+    table.write_parquet(out / "user_category_day.parquet")
+    logger.info("user table: {} rows, {} users", len(table), table["user_id"].n_unique())
 
 
 @dataclass
@@ -115,6 +138,7 @@ class CounterTables:
     item_day: pl.DataFrame
     category_day: pl.DataFrame
     item_history_day: pl.DataFrame
+    user_category_day: pl.DataFrame | None  # None: built before user tables existed (see --users-only)
 
 
 def load_tables(config: CountersConfig) -> CounterTables:
@@ -130,6 +154,7 @@ def load_tables(config: CountersConfig) -> CounterTables:
         pl.read_parquet(directory / "item_day" / "*.parquet"),
         pl.read_parquet(directory / "category_day.parquet"),
         pl.read_parquet(directory / "item_history_day" / "*.parquet"),
+        pl.read_parquet(user_path) if (user_path := directory / "user_category_day.parquet").exists() else None,
     )
 
 
@@ -213,15 +238,62 @@ def counter_features(feeds: pl.DataFrame, candidates: pl.DataFrame, tables: Coun
     return candidates.with_columns(values)
 
 
+USER_PAST_COLUMNS = ["up_log_user_shows", "up_user_rate", "up_cat_shows_share", "up_cat_pos_share", "up_cat_rate"]
+
+
+def user_past_features(feeds: pl.DataFrame, candidates: pl.DataFrame, tables: CounterTables) -> pl.DataFrame:
+    """The user's own labelled past up to the cutoff (feed day - lag, as for the counters): how much they were
+    shown and clicked overall, and the candidate's category share of their shows and clicks and its click rate
+    (shrunk towards the user's overall rate). NaN for unknown users (user_id 0) and users with no past."""
+    if tables.user_category_day is None:
+        raise FileNotFoundError("No user table: run python -m ranker.counters --data <config> --users-only")
+    config = tables.config
+    sizes = feeds["item_id"].list.len().to_numpy()
+    cutoff = np.repeat((feeds["timestamp"] // DAY).to_numpy() - config.lag_days, sizes).astype(np.int32)
+    rows = candidates.select("feed_id", "category_id").with_columns(
+        user_id=pl.Series(np.repeat(feeds["user_id"].to_numpy(), sizes)), cutoff=pl.Series(cutoff)
+    )
+    keys = ["user_id", "category_id", "cutoff"]
+    past = (
+        rows.select(keys).unique().filter(pl.col("user_id") != 0)
+        .join(tables.user_category_day, on="user_id", how="inner")  # all of the user's categories
+        .filter(pl.col("day") <= pl.col("cutoff"))
+        .with_columns(same=pl.col("category_id") == pl.col("category_id_right"))
+        .group_by(keys)
+        .agg(
+            user_shows=pl.col("shows").sum(),
+            user_positives=pl.col("positives").sum(),
+            cat_shows=pl.col("shows").filter("same").sum(),
+            cat_positives=pl.col("positives").filter("same").sum(),
+        )
+    )
+    alpha = config.smoothing
+    user_rate = pl.col("user_positives") / pl.col("user_shows")
+    features = rows.join(past, on=keys, how="left", maintain_order="left").with_columns(
+        up_log_user_shows=pl.col("user_shows").log1p(),
+        up_user_rate=user_rate,
+        up_cat_shows_share=pl.col("cat_shows") / pl.col("user_shows"),
+        up_cat_pos_share=pl.col("cat_positives") / pl.col("user_positives"),
+        up_cat_rate=(pl.col("cat_positives") + alpha * user_rate) / (pl.col("cat_shows") + alpha),
+    )
+    values = features.select(pl.col(USER_PAST_COLUMNS).cast(pl.Float32).fill_nan(None).fill_null(float("nan")))
+    return candidates.with_columns(values)
+
+
 @click.command()
 @click.option("--data", "data_path", required=True, help="Data config whose counters section to build.")
 @click.option("--buckets", default=8, show_default=True, help="Item passes; more = less memory, same result.")
-def main(data_path: str, buckets: int):
+@click.option("--users-only", is_flag=True, help="Only (re)build the user table next to existing counter tables.")
+def main(data_path: str, buckets: int, users_only: bool):
     data = build(DataConfig, load_data_values(data_path))
     if data.counters is None:
         raise click.UsageError(f"{data_path} has no counters section")
     logger.info("Building counter tables: {}", asdict(data.counters))
-    build_tables(data.counters, buckets)
+    if users_only:
+        load_tables(data.counters)  # the existing tables must come from the same sources
+        build_user_table(data.counters)
+    else:
+        build_tables(data.counters, buckets)
 
 
 if __name__ == "__main__":

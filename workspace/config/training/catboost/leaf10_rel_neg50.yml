@@ -1,0 +1,33 @@
+# leaf10_he3_hseq_neg50.yml + relative.
+# Baseline features for local development on data/dev. Deviations from baseline.yml:
+#   objective QuerySoftMax instead of YetiRank (~11x faster per tree on CPU), CPU, 100 trees, dev data
+#   (25 train partitions), category_id as one-hot splits instead of CTRs (33% faster, ~37% less memory,
+#   val NDCG not worse). category_id has 53 values: re-check its cardinality on the full data.
+experiment: catboost
+data: workspace/config/data/dev.yml
+feature_groups: [raw, user_item_embedding, history_embedding, history_stats, history_embedding_v2, history_embedding_v3, history_sequence, relative]
+negative_fraction: 0.5  # all positives, half of the negatives (train only)
+feature_cache: true  # reuse computed feature groups from the data config's cache_dir
+log_every: 1  # log train/val metrics to MLflow every N trees
+model:
+  name: catboost
+  params:
+    objective: QuerySoftMax
+    boosting_type: Plain
+    max_ctr_complexity: 1
+    one_hot_max_size: 64  # > number of category_id values (53) -> one-hot splits, no CTRs
+    eval_metric: "NDCG:top=30;type=Base"
+    metric_period: 1  # with early stopping CatBoost evaluates every tree regardless of this setting
+    learning_rate: 0.4
+    leaf_estimation_iterations: 10  # experiment: leaf steps vs baseline_dev (1)
+    num_trees: 100
+    l2_leaf_reg: 5
+    nan_mode: Min
+    random_state: 666
+    task_type: CPU
+    thread_count: 4
+    allow_writing_files: false
+  fit_params:
+    verbose: 10
+    use_best_model: true
+    early_stopping_rounds: 50

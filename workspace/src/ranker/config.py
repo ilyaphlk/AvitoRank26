@@ -55,7 +55,10 @@ class TrainConfig:
     output_dir: str = "workspace/experiments"
     feature_cache: bool = False  # read/write computed feature groups under each split's cache_dir
     train_on_val: bool = False  # final model: fit on train + val, no eval set and no val metrics
+    negative_fraction: float = 1.0  # keep this share of negative train rows (all positives kept; val untouched)
+    negative_seed: int = 0  # which negatives are kept (deterministic hash of feed_id, item_id and this seed)
     log_every: int | None = None  # log training metrics to MLflow every N iterations; None = only final metrics
+    system_metrics: bool = True  # MLflow samples CPU / memory / disk / network every 10 s during the run
 
 
 def build(cls, values: dict):

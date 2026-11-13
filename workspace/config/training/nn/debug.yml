@@ -1,0 +1,18 @@
+# Fast end-to-end check of the neural ranker (one partition per split, short history, 1 epoch).
+experiment: debug
+data: workspace/config/data/debug.yml
+history_length: 16
+model:
+  width: 32
+  heads: 4
+  history_layers: 1
+  candidate_layers: 1
+  dropout: 0.1
+training:
+  epochs: 1
+  batch_size: 64
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  threads: 2
+  seed: 0
+  log_every: 20
