@@ -8,7 +8,8 @@ from ranker.config import DataConfig, build, load_data_values, read_yaml
 
 @dataclass(frozen=True)
 class NNModelConfig:
-    width: int = 64
+    kind: str = "transformer"  # "transformer" (attention over the history) or "dcn" (DCN-v2 on tabular features)
+    width: int = 64  # dcn: width of the deep layers
     heads: int = 4
     history_layers: int = 1
     candidate_layers: int = 1
@@ -18,6 +19,10 @@ class NNModelConfig:
     input_scale: float = 1 / 127
     embedding_init_std: float | None = None  # init std of the category/type/source/position tables; None = N(0, 1)
     similarity_features: bool = False  # explicit candidate-user / candidate-history cosines as inputs
+    cross_head: bool = False  # transformer: cross layers between the score head's inputs and its MLP
+    cross_layers: int = 3  # dcn, or transformer with cross_head: DCN-v2 cross layers x_{l+1} = x_0 * (W x_l + b) + x_l (full rank)
+    deep_layers: int = 2  # dcn: MLP layers stacked on the cross network
+    embedding_inputs: bool = True  # dcn: also the item and user embeddings (projected) besides tabular features
 
 
 @dataclass(frozen=True)
@@ -38,6 +43,12 @@ class NNConfig:
     experiment: str
     data: DataConfig
     history_length: int = 64  # newest history events fed to the model
+    # Tabular features per candidate (ranker.features groups, read from the feature cache); categorical columns
+    # are left out (category_id is a learned embedding already). Normalized by statistics fitted on train.
+    feature_groups: list[str] = field(default_factory=list)
+    tabular_dtype: str = "float32"  # "float16" halves the tabular features' memory (values are normalized anyway)
+    negative_fraction: float = 1.0  # train only: keep every positive and this share of the negatives
+    negative_seed: int = 0
     model: NNModelConfig = field(default_factory=NNModelConfig)
     training: NNTrainingConfig = field(default_factory=NNTrainingConfig)
     output_dir: str = "workspace/experiments"

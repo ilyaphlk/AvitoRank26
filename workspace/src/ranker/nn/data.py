@@ -18,8 +18,10 @@ import numpy as np
 import polars as pl
 from loguru import logger
 
-from ranker.config import SplitConfig, resolve
+from ranker.config import CountersConfig, SplitConfig, resolve
+from ranker.counters import load_tables
 from ranker.data import explode_candidates, gather_embeddings, item_embeddings, partitions, read_feeds
+from ranker.features import GROUPS, Context, build_partition, feature_columns, subsample_negatives
 
 VERSION = 1
 CANDIDATE_ARRAYS = ["feed_id", "item_id", "embedding", "floats", "category", "has_embedding", "target"]
@@ -106,24 +108,86 @@ class FeedData:
         return len(self.arrays["offsets"]) - 1
 
 
-def load_split(split: SplitConfig, history_length: int) -> FeedData:
+HISTORY_ARRAYS = [name for name in FEED_ARRAYS if name.startswith("history_")]
+
+
+def tabular_columns(groups: list[str]) -> list[str]:
+    columns, categorical = feature_columns(groups)
+    return [c for c in columns if c not in categorical]
+
+
+def load_tabular(split: SplitConfig, path: Path, groups: list[str], context: Context, arrays: dict) -> np.ndarray:
+    """[candidates, features] float32 of one partition, rows aligned with its prepared arrays."""
+    frame = build_partition(path, groups, context, resolve(split.cache_dir))
+    if not (np.array_equal(frame["feed_id"].to_numpy(), arrays["feed_id"])
+            and np.array_equal(frame["item_id"].to_numpy(), arrays["item_id"])):
+        raise ValueError(f"Feature rows do not line up with the prepared arrays of {path}")
+    return frame.select(tabular_columns(groups)).cast(pl.Float32).to_numpy()
+
+
+def kept_rows(part: dict, fraction: float, seed: int) -> np.ndarray | None:
+    """Candidate rows kept by negative subsampling (None = all): every positive and a deterministic `fraction`
+    of the negatives, by the rule of ranker.features.subsample_negatives."""
+    if fraction >= 1.0:
+        return None
+    rows = pl.DataFrame({"feed_id": part["feed_id"], "item_id": part["item_id"], "target": part["target"]})
+    kept = subsample_negatives(rows.with_row_index("row"), fraction, seed)["row"].to_numpy()
+    mask = np.zeros(len(rows), dtype=bool)
+    mask[kept] = True
+    return mask
+
+
+def load_split(split: SplitConfig, history_length: int, feature_groups: list[str] = (),
+               counters: CountersConfig | None = None, with_history: bool = True,
+               tabular_dtype: str = "float32", negative_fraction: float = 1.0, negative_seed: int = 0,
+               extra: FeedData | None = None) -> FeedData:
+    """with_history=False leaves out the history arrays (the largest part; models that do not attend to the
+    history need not hold them). With feature_groups, arrays["tabular"] holds their non-categorical columns.
+    negative_fraction < 1 keeps every positive and that share of the negatives (for training data).
+    extra: feeds appended after the split's own (e.g. val for train_on_val), in the same arrays.
+    Every array is written partition by partition into one preallocated array (no second copy at the peak)."""
     embeddings = item_embeddings(split)
-    parts = []
     files = partitions(split)
+    parts, keeps, sizes = [], [], []
     for i, path in enumerate(files, 1):
-        parts.append(load_partition(split, path, history_length, embeddings))
+        part = load_partition(split, path, history_length, embeddings)
+        keep = kept_rows(part, negative_fraction, negative_seed)
+        feed_sizes = np.diff(part["offsets"])
+        if keep is not None:
+            feed_rows = np.repeat(np.arange(len(feed_sizes)), feed_sizes)
+            feed_sizes = np.bincount(feed_rows, weights=keep, minlength=len(feed_sizes)).astype(np.int64)
+        parts.append(part), keeps.append(keep), sizes.append(feed_sizes)
         logger.debug("{}/{} {}", i, len(files), path.name)
-    arrays = {name: np.concatenate([p[name] for p in parts]) for name in CANDIDATE_ARRAYS + FEED_ARRAYS if name != "offsets"}
-    sizes = np.concatenate([np.diff(p["offsets"]) for p in parts])
+    if extra is not None:
+        sizes.append(np.diff(extra.arrays["offsets"]))
+    n_rows, n_feeds = sum(int(s.sum()) for s in sizes), sum(len(s) for s in sizes)
+    names = [n for n in CANDIDATE_ARRAYS + FEED_ARRAYS if n != "offsets" and (with_history or n not in HISTORY_ARRAYS)]
+    arrays = {name: np.empty((n_rows if name in CANDIDATE_ARRAYS else n_feeds, *parts[0][name].shape[1:]),
+                             dtype=parts[0][name].dtype) for name in names}
+    if feature_groups:
+        needs_counters = any(GROUPS[g].needs_counters for g in feature_groups)
+        context = Context(embeddings, load_tables(counters) if needs_counters else None)
+        arrays["tabular"] = np.empty((n_rows, len(tabular_columns(list(feature_groups)))), dtype=tabular_dtype)
+    row = feed = 0
+    for path, part, keep, feed_sizes in zip(files, parts, keeps, sizes):
+        rows, select = int(feed_sizes.sum()), slice(None) if keep is None else keep
+        for name in names:
+            if name in CANDIDATE_ARRAYS:
+                arrays[name][row : row + rows] = part[name][select]
+            else:
+                arrays[name][feed : feed + len(feed_sizes)] = part[name]
+        if feature_groups:
+            values = load_tabular(split, path, list(feature_groups), context, part)[select]
+            if np.nanmax(np.abs(values), initial=0) > np.finfo(arrays["tabular"].dtype).max:
+                raise ValueError(f"Tabular features of {path} overflow {tabular_dtype}")
+            arrays["tabular"][row : row + rows] = values
+        row, feed = row + rows, feed + len(feed_sizes)
+    if extra is not None:
+        for name, values in arrays.items():
+            values[row if name in CANDIDATE_ARRAYS + ["tabular"] else feed:] = extra.arrays[name]
+    sizes = np.concatenate(sizes)
     arrays["offsets"] = np.r_[0, np.cumsum(sizes)].astype(np.int64)
     logger.info("{}: {} files, {} feeds, {} candidates", split.impressions, len(files), len(sizes), len(arrays["item_id"]))
-    return FeedData(arrays)
-
-
-def concat(a: FeedData, b: FeedData) -> FeedData:
-    arrays = {name: np.concatenate([a.arrays[name], b.arrays[name]]) for name in a.arrays if name != "offsets"}
-    sizes = np.concatenate([np.diff(a.arrays["offsets"]), np.diff(b.arrays["offsets"])])
-    arrays["offsets"] = np.r_[0, np.cumsum(sizes)].astype(np.int64)
     return FeedData(arrays)
 
 
@@ -136,7 +200,8 @@ def main(config_path: str, data_path: str | None):
 
     config = load_nn_config(config_path, data_path)
     for split in (config.data.train, config.data.val, config.data.test):
-        load_split(split, config.history_length)
+        load_split(split, config.history_length, config.feature_groups, config.data.counters,
+                   tabular_dtype=config.tabular_dtype)
 
 
 if __name__ == "__main__":

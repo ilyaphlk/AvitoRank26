@@ -21,14 +21,14 @@ from loguru import logger
 from ranker.config import resolve, to_dict
 from ranker.metrics import ndcg
 from ranker.nn.config import load_nn_config
-from ranker.nn.data import FeedData, concat, load_split
-from ranker.nn.model import Ranker, collate, listwise_loss, size_bucketed_batches
+from ranker.nn.data import FeedData, load_split, tabular_columns
+from ranker.nn.model import build_model, collate, listwise_loss, size_bucketed_batches
 from ranker.tracking import start_run
 from ranker.train import flatten, split_stats, timed
 
 
 @torch.no_grad()
-def predict_scores(model: Ranker, data: FeedData, batch_size: int = 256) -> np.ndarray:
+def predict_scores(model: torch.nn.Module, data: FeedData, batch_size: int = 256) -> np.ndarray:
     """Score of every candidate row of data, in row order."""
     model.eval()
     scores = np.empty(len(data.arrays["item_id"]), dtype=np.float32)
@@ -45,8 +45,16 @@ def predictions_frame(data: FeedData, scores: np.ndarray) -> pl.DataFrame:
                          "score": scores.astype(np.float32)})
 
 
-def frame_stats(prefix: str, data: FeedData) -> dict:
-    return split_stats(prefix, pl.DataFrame({"feed_id": data.arrays["feed_id"], "target": data.arrays["target"]}))
+def frame_stats(prefix: str, data: FeedData, rows: slice = slice(None)) -> dict:
+    a = data.arrays
+    return split_stats(prefix, pl.DataFrame({"feed_id": a["feed_id"][rows], "target": a["target"][rows]}))
+
+
+def split_options(config) -> dict:
+    """load_split arguments for a config: tabular features if any; history only for the transformer."""
+    return {"history_length": config.history_length, "feature_groups": config.feature_groups,
+            "counters": config.data.counters, "with_history": config.model.kind == "transformer",
+            "tabular_dtype": config.tabular_dtype}
 
 
 @click.command()
@@ -70,13 +78,18 @@ def main(config_path: str, data_path: str | None):
         mlflow.log_params(flatten(to_dict(config)))
         timings = {}
         with timed("data", timings):
-            train = load_split(config.data.train, config.history_length)
-            val = load_split(config.data.val, config.history_length)
-        metrics = {**frame_stats("train", train), **frame_stats("val", val)}
-        if config.train_on_val:
-            train = concat(train, val)
+            val = load_split(config.data.val, **split_options(config))
+            # train_on_val: val is written into the train arrays directly (concatenating afterwards briefly
+            # held two copies of the train data: 15 GB at 50 partitions).
+            train = load_split(config.data.train, **split_options(config),
+                               negative_fraction=config.negative_fraction, negative_seed=config.negative_seed,
+                               extra=val if config.train_on_val else None)
+        own_rows = len(train.arrays["item_id"]) - (len(val.arrays["item_id"]) if config.train_on_val else 0)
+        metrics = {**frame_stats("train", train, slice(0, own_rows)), **frame_stats("val", val)}
 
-        model = Ranker(config.model, config.history_length)
+        model = build_model(config.model, config.history_length, len(tabular_columns(config.feature_groups)))
+        if config.feature_groups:
+            model.normalize.fit(train.arrays["tabular"], seed=t.seed)
         optimizer = torch.optim.AdamW(model.parameters(), lr=t.learning_rate, weight_decay=t.weight_decay)
         metrics["parameters"] = sum(p.numel() for p in model.parameters())
         sizes = np.diff(train.arrays["offsets"])

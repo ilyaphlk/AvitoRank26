@@ -1,0 +1,23 @@
+# DCN-v2 (stacked: cross network, then MLP) on the features of catboost/leaf10_fc_neg50.yml (the best fast
+# CatBoost model) plus the item and user embeddings; listwise softmax loss. 25 dev train partitions.
+experiment: nn
+data: workspace/config/data/dev.yml
+feature_groups: [raw, user_item_embedding, history_embedding, history_stats, history_embedding_v2, history_embedding_v3, history_sequence, feed_context]
+model:
+  kind: dcn
+  width: 256
+  cross_layers: 3
+  deep_layers: 2
+  dropout: 0.1
+  input_scale: 0.0442  # sqrt(128)/256: unit vectors x sqrt(d), component std ~1
+  embedding_inputs: true
+training:
+  epochs: 4
+  batch_size: 64
+  learning_rate: 0.001
+  schedule: onecycle
+  warmup_fraction: 0.05
+  weight_decay: 0.0001
+  threads: 2
+  seed: 0
+  log_every: 1

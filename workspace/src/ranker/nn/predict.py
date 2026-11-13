@@ -13,9 +13,9 @@ from loguru import logger
 
 from ranker.metrics import ndcg
 from ranker.nn.config import NNConfig, load_nn_config
-from ranker.nn.data import load_split
-from ranker.nn.model import Ranker
-from ranker.nn.train import predictions_frame, predict_scores
+from ranker.nn.data import load_split, tabular_columns
+from ranker.nn.model import build_model
+from ranker.nn.train import predictions_frame, predict_scores, split_options
 from ranker.predict import check_submission
 
 
@@ -28,9 +28,9 @@ def main(run_dir: str, split: str, data_path: str | None, tag: str | None):
     run_dir = Path(run_dir).resolve()
     config: NNConfig = load_nn_config(run_dir / "config.yaml", data_path)
     torch.set_num_threads(config.training.threads)
-    model = Ranker(config.model, config.history_length)
+    model = build_model(config.model, config.history_length, len(tabular_columns(config.feature_groups)))
     model.load_state_dict(torch.load(run_dir / "model.pt"))
-    data = load_split(getattr(config.data, split), config.history_length)
+    data = load_split(getattr(config.data, split), **split_options(config))
     predictions = predictions_frame(data, predict_scores(model, data))
 
     name = f"{split}_{tag}" if tag else split

@@ -21,20 +21,26 @@ def collate(data: FeedData, feeds: np.ndarray) -> dict[str, torch.Tensor]:
     valid = rows >= 0
     take = np.where(valid, rows, 0)
     floats = np.concatenate([a["floats"][take], a["has_embedding"][take][..., None].astype(np.float32)], axis=-1)
-    return {
+    batch = {
         "embedding": torch.from_numpy(a["embedding"][take]),
         "floats": torch.from_numpy(floats),
         "category": torch.from_numpy(a["category"][take].astype(np.int64)),
         "valid": torch.from_numpy(valid),
         "target": torch.from_numpy(a["target"][take].astype(np.float32) * valid),
         "user": torch.from_numpy(np.ascontiguousarray(a["user"][feeds])),
-        "history_embedding": torch.from_numpy(np.ascontiguousarray(a["history_embedding"][feeds])),
-        "history_category": torch.from_numpy(a["history_category"][feeds].astype(np.int64)),
-        "history_type": torch.from_numpy(a["history_type"][feeds].astype(np.int64)),
-        "history_source": torch.from_numpy(a["history_source"][feeds].astype(np.int64)),
-        "history_valid": torch.from_numpy(a["history_valid"][feeds].astype(bool)),
         "rows": torch.from_numpy(rows),  # candidate row in data per position (-1 = padding)
     }
+    if "history_embedding" in a:  # left out when loaded with with_history=False
+        batch |= {
+            "history_embedding": torch.from_numpy(np.ascontiguousarray(a["history_embedding"][feeds])),
+            "history_category": torch.from_numpy(a["history_category"][feeds].astype(np.int64)),
+            "history_type": torch.from_numpy(a["history_type"][feeds].astype(np.int64)),
+            "history_source": torch.from_numpy(a["history_source"][feeds].astype(np.int64)),
+            "history_valid": torch.from_numpy(a["history_valid"][feeds].astype(bool)),
+        }
+    if "tabular" in a:
+        batch["tabular"] = torch.from_numpy(a["tabular"][take].astype(np.float32, copy=False))
+    return batch
 
 
 def size_bucketed_batches(sizes: np.ndarray, batch_size: int, rng: np.random.Generator | None,
@@ -95,13 +101,16 @@ def similarities(batch: dict[str, torch.Tensor]) -> torch.Tensor:
 
 
 class Ranker(nn.Module):
-    def __init__(self, config: NNModelConfig, history_length: int):
+    def __init__(self, config: NNModelConfig, history_length: int, n_tabular: int = 0):
         super().__init__()
         self.config = config
         w = config.width
         self.item = nn.Linear(128, w)  # shared by candidates and history: same space for both
         self.category = nn.Embedding(N_CATEGORIES, w)
         self.candidate_floats = nn.Linear(6, w)  # f1-f5 + has-embedding flag
+        if n_tabular:  # tabular features: into the candidate token, and into the score head
+            self.normalize = Normalizer(n_tabular)
+            self.tabular = nn.Linear(2 * n_tabular, w)
         self.event_type = nn.Embedding(N_TYPES, w)
         self.event_source = nn.Embedding(N_SOURCES, w)
         self.position = nn.Embedding(history_length, w)
@@ -112,7 +121,10 @@ class Ranker(nn.Module):
         extra = N_SIMILARITIES if config.similarity_features else 0
         if extra:
             self.similarity = nn.Linear(extra, w)
-        self.score = nn.Sequential(nn.Linear(3 * w + extra, w), nn.GELU(), nn.Linear(w, 1))
+        head = 3 * w + extra + 2 * n_tabular
+        if config.cross_head:
+            self.cross_head = nn.ModuleList(CrossLayer(head) for _ in range(config.cross_layers))
+        self.score = nn.Sequential(nn.Linear(head, w), nn.GELU(), nn.Linear(w, 1))
         if config.embedding_init_std is not None:
             for table in (self.category, self.event_type, self.event_source, self.position):
                 nn.init.normal_(table.weight, std=config.embedding_init_std)
@@ -128,6 +140,9 @@ class Ranker(nn.Module):
         sims = similarities(batch) if self.config.similarity_features else None
         if sims is not None:
             candidates = candidates + self.similarity(sims)
+        tabular = self.normalize(batch["tabular"]) if hasattr(self, "normalize") else None
+        if tabular is not None:
+            candidates = candidates + self.tabular(tabular)
         positions = torch.arange(batch["history_type"].shape[1], device=candidates.device)
         history = (
             self.item(batch["history_embedding"].float() * scale)
@@ -143,9 +158,105 @@ class Ranker(nn.Module):
         history = self.history(history, src_key_padding_mask=history_pad)
         attended, _ = self.cross(candidates, history, history, key_padding_mask=history_pad, need_weights=False)
         context = self.candidates(candidates + attended, src_key_padding_mask=~batch["valid"])
-        head = [context, attended, candidates * user] + ([sims] if sims is not None else [])
-        scores = self.score(torch.cat(head, dim=-1)).squeeze(-1)
+        head = [context, attended, candidates * user] + [x for x in (sims, tabular) if x is not None]
+        x0 = x = torch.cat(head, dim=-1)
+        for layer in getattr(self, "cross_head", []):
+            x = layer(x0, x)
+        scores = self.score(x).squeeze(-1)
         return scores.masked_fill(~batch["valid"], float("-inf"))
+
+
+class Normalizer(nn.Module):
+    """Tabular features -> [standardized values, missing flags]. Count-like columns (non-negative, max > 2 on
+    train) get log1p; values are clipped to the train 0.1-99.9 percentiles, then standardized; missing values
+    become 0 with flag 1. Statistics are buffers, so they are saved with the model."""
+
+    def __init__(self, n: int):
+        super().__init__()
+        for name in ("log", "lo", "hi", "mean", "std"):
+            self.register_buffer(name, torch.zeros(n) if name != "log" else torch.zeros(n, dtype=torch.bool))
+
+    def fit(self, values: np.ndarray, sample: int = 1_000_000, seed: int = 0) -> None:
+        rows = np.random.default_rng(seed).choice(len(values), min(sample, len(values)), replace=False)
+        x = torch.from_numpy(np.asarray(values[np.sort(rows)], dtype=np.float32))
+        present = ~torch.isnan(x)
+        any_present = present.any(0)
+        lo = torch.where(present, x, torch.inf).min(0).values
+        hi = torch.where(present, x, -torch.inf).max(0).values
+        self.log.copy_(any_present & (lo >= 0) & (hi > 2))
+        x = torch.where(self.log, torch.log1p(x.clamp(min=0)), x)
+        q = torch.from_numpy(np.nanpercentile(x.numpy(), [0.1, 99.9], axis=0).astype(np.float32)).nan_to_num(0.0)
+        self.lo.copy_(q[0]), self.hi.copy_(q[1])
+        x = x.clamp(self.lo, self.hi)
+        count = present.sum(0).clamp(min=1)
+        mean = torch.where(present, x, 0).sum(0) / count
+        std = (torch.where(present, (x - mean) ** 2, 0).sum(0) / count).sqrt()
+        self.mean.copy_(mean), self.std.copy_(torch.where(std > 1e-6, std, torch.ones_like(std)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        missing = torch.isnan(x)
+        x = torch.where(self.log, torch.log1p(x.clamp(min=0)), x)
+        z = (x.clamp(self.lo, self.hi) - self.mean) / self.std
+        return torch.cat([z.masked_fill(missing, 0.0), missing.float()], dim=-1)
+
+
+class CrossLayer(nn.Module):
+    """DCN-v2 cross layer: x_{l+1} = x_0 * (W x_l + b) + x_l."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.linear = nn.Linear(d, d)
+
+    def forward(self, x0: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return x0 * self.linear(x) + x
+
+
+CATEGORY_DIM, EMBEDDING_DIM = 16, 32  # dcn: category embedding size; item/user embedding projection size
+
+
+class DCN(nn.Module):
+    """Stacked DCN-v2 scoring each candidate on its own (tabular features, category, optionally the item and
+    user embeddings); trained listwise like the transformer ranker."""
+
+    def __init__(self, config: NNModelConfig, n_tabular: int):
+        super().__init__()
+        self.config = config
+        self.normalize = Normalizer(n_tabular)
+        self.category = nn.Embedding(N_CATEGORIES, CATEGORY_DIM)
+        d = 2 * n_tabular + CATEGORY_DIM
+        if config.embedding_inputs:
+            self.item = nn.Linear(128, EMBEDDING_DIM)
+            self.user = nn.Linear(128, EMBEDDING_DIM)
+            d += 2 * EMBEDDING_DIM
+        self.cross = nn.ModuleList(CrossLayer(d) for _ in range(config.cross_layers))
+        deep, width = [], d
+        for _ in range(config.deep_layers):
+            deep += [nn.Linear(width, config.width), nn.ReLU(), nn.Dropout(config.dropout)]
+            width = config.width
+        self.deep = nn.Sequential(*deep)
+        self.score = nn.Linear(width, 1)
+
+    def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        inputs = [self.normalize(batch["tabular"]), self.category(batch["category"])]
+        if self.config.embedding_inputs:
+            scale = self.config.input_scale
+            user = self.user(batch["user"].float() * scale)[:, None].expand(-1, batch["category"].shape[1], -1)
+            inputs += [self.item(batch["embedding"].float() * scale), user]
+        x0 = x = torch.cat(inputs, dim=-1)
+        for layer in self.cross:
+            x = layer(x0, x)
+        scores = self.score(self.deep(x)).squeeze(-1)
+        return scores.masked_fill(~batch["valid"], float("-inf"))
+
+
+def build_model(config: NNModelConfig, history_length: int, n_tabular: int) -> nn.Module:
+    if config.kind == "transformer":
+        return Ranker(config, history_length, n_tabular)
+    if config.kind == "dcn":
+        if not n_tabular:
+            raise ValueError("The dcn model needs tabular features: set feature_groups in the config")
+        return DCN(config, n_tabular)
+    raise ValueError(f"Unknown model kind {config.kind!r}")
 
 
 def listwise_loss(scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:

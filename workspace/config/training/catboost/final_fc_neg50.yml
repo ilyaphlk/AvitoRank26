@@ -1,0 +1,28 @@
+# Final model: leaf10_fc_neg50 features, trained on 25 train partitions (half the negatives) + all 64 val
+# partitions, 100 trees, scored on the full test split. CatBoost half of the DCN blend (weight 0.2).
+experiment: catboost
+data: workspace/config/data/dev_fullval.yml
+train_on_val: true  # fit on train + all 64 val partitions
+feature_groups: [raw, user_item_embedding, history_embedding, history_stats, history_embedding_v2, history_embedding_v3, history_sequence, feed_context]
+negative_fraction: 0.5  # all positives, half of the negatives (train only)
+feature_cache: true  # reuse computed feature groups from the data config's cache_dir
+log_every: 1  # log train/val metrics to MLflow every N trees
+model:
+  name: catboost
+  params:
+    objective: QuerySoftMax
+    boosting_type: Plain
+    max_ctr_complexity: 1
+    one_hot_max_size: 64  # > number of category_id values (53) -> one-hot splits, no CTRs
+    eval_metric: "NDCG:top=30;type=Base"
+    learning_rate: 0.4
+    leaf_estimation_iterations: 10  # experiment: leaf steps vs baseline_dev (1)
+    num_trees: 100  # fixed: the train-only twin (leaf10_fc_neg50) used 97 of 100 with early stopping
+    l2_leaf_reg: 5
+    nan_mode: Min
+    random_state: 666
+    task_type: CPU
+    thread_count: 4
+    allow_writing_files: false
+  fit_params:
+    verbose: 10

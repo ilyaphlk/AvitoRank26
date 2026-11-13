@@ -1,0 +1,21 @@
+# debug.yml + tabular features and a DCN-v2 cross head (used by tests).
+experiment: debug
+data: workspace/config/data/debug.yml
+history_length: 16
+feature_groups: [raw, user_item_embedding, history_embedding, history_stats, history_embedding_v2, history_embedding_v3, history_sequence, feed_context]
+model:
+  width: 32
+  heads: 4
+  history_layers: 1
+  candidate_layers: 1
+  dropout: 0.1
+  cross_head: true
+  cross_layers: 2
+training:
+  epochs: 1
+  batch_size: 64
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  threads: 2
+  seed: 0
+  log_every: 20

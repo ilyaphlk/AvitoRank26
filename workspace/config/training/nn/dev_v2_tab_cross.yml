@@ -1,0 +1,27 @@
+# dev_v2_tab.yml + DCN-v2 cross layers in the score head (over attention outputs, similarities, tabular features).
+experiment: nn
+data: workspace/config/data/dev.yml
+history_length: 64
+feature_groups: [raw, user_item_embedding, history_embedding, history_stats, history_embedding_v2, history_embedding_v3, history_sequence, feed_context]  # catboost/leaf10_fc_neg50.yml features, normalized
+tabular_dtype: float16  # with the history arrays, float32 features did not fit in RAM
+model:
+  width: 64
+  heads: 4
+  history_layers: 1
+  candidate_layers: 1
+  dropout: 0.1
+  input_scale: 0.0442  # sqrt(128)/256: unit vectors x sqrt(d), component std ~1
+  embedding_init_std: 0.02
+  similarity_features: true
+  cross_head: true
+  cross_layers: 3
+training:
+  epochs: 4
+  batch_size: 64
+  learning_rate: 0.003
+  schedule: onecycle
+  warmup_fraction: 0.05
+  weight_decay: 0.0001
+  threads: 2  # faster than 4 on this machine (benchmark)
+  seed: 0
+  log_every: 1  # every batch
