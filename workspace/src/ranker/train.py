@@ -6,6 +6,7 @@ The run directory (output_dir/experiment/<config name>-<timestamp>) contains the
 (config.yaml), the model, val predictions and metrics; `ranker.predict` needs only this directory.
 """
 
+import gc
 import json
 import time
 from contextlib import contextmanager
@@ -72,23 +73,29 @@ def main(config_path: str, data_path: str | None):
         timings = {}
         features, categorical = feature_columns(config.feature_groups)
         with timed("features", timings):
-            train = build_split(config.data.train, config.feature_groups, config.feature_cache)
-            val = build_split(config.data.val, config.feature_groups, config.feature_cache)
+            train = build_split(config.data.train, config.feature_groups, config.feature_cache, config.data.counters)
+            val = build_split(config.data.val, config.feature_groups, config.feature_cache, config.data.counters)
 
         metrics = {**split_stats("train", train), **split_stats("val", val)}
         model = MODELS[config.model.name](features, categorical, config.model.params, config.model.fit_params)
+        # Convert to the model's format, then drop the feature frames before fitting: holding both copies of
+        # ~12M rows x ~60 features was the largest avoidable part of peak memory.
         if config.train_on_val:
             # Final model: val is training data, so there is no eval set (fix the number of trees in the
             # config) and val metrics would be meaningless.
-            with timed("fit", timings):
-                metrics |= model.fit(pl.concat([train, val]), None, log_every=config.log_every)
-            model.save(run_dir)
+            train_data, val_data = model.prepare(pl.concat([train, val])), None
+            del train, val
         else:
             # Val doubles as the early-stopping set (as in the competition baseline), so val metrics are
-            # slightly optimistic.
-            with timed("fit", timings):
-                metrics |= model.fit(train, val, log_every=config.log_every)
-            model.save(run_dir)
+            # slightly optimistic. The val frame is small and kept for predictions.
+            train_data, val_data = model.prepare(train), model.prepare(val)
+            del train
+        gc.collect()
+        with timed("fit", timings):
+            metrics |= model.fit(train_data, val_data, log_every=config.log_every)
+        model.save(run_dir)
+        del train_data, val_data
+        if not config.train_on_val:
             with timed("predict_val", timings):
                 predictions = val.select("feed_id", "item_id", "target").with_columns(
                     score=pl.Series(model.predict(val), dtype=pl.Float32)

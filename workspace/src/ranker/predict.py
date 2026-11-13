@@ -37,19 +37,21 @@ def check_submission(predictions: pl.DataFrame, sample_path: str) -> None:
 @click.option("--run-dir", required=True, help="Run directory produced by ranker.train.")
 @click.option("--split", type=click.Choice(["test", "val"]), default="test")
 @click.option("--data", "data_path", default=None, help="Data config to score instead of the run's own.")
-def main(run_dir: str, split: str, data_path: str | None):
+@click.option("--tag", default=None, help="Name outputs <split>_<tag>_*, e.g. to keep other val predictions intact.")
+def main(run_dir: str, split: str, data_path: str | None, tag: str | None):
     run_dir = Path(run_dir).resolve()  # command-line paths are relative to the current directory
     config = load_train_config(run_dir / "config.yaml", data_path)
     features, categorical = feature_columns(config.feature_groups)
     model = MODELS[config.model.name](features, categorical, config.model.params, config.model.fit_params)
     model.load(run_dir)
 
-    data = build_split(getattr(config.data, split), config.feature_groups, config.feature_cache)
+    data = build_split(getattr(config.data, split), config.feature_groups, config.feature_cache, config.data.counters)
     labels = [LABEL] if LABEL in data.columns else []
     predictions = data.select(*KEY_COLUMNS, *labels).with_columns(
         score=pl.Series(model.predict(data), dtype=pl.Float32)
     )
 
+    name = f"{split}_{tag}" if tag else split  # output file prefix
     artifacts = []
     if split == "test":
         if config.data.sample_submission:
@@ -57,14 +59,14 @@ def main(run_dir: str, split: str, data_path: str | None):
         output = run_dir / "submission.parquet"
         predictions.select(*KEY_COLUMNS, "score").write_parquet(output)
     else:
-        output = run_dir / f"{split}_predictions.parquet"
+        output = run_dir / f"{name}_predictions.parquet"
         predictions.write_parquet(output)
     artifacts.append(output)
     if labels:
-        metrics = {f"{split}_{name}": value for name, value in ndcg(predictions).items()}
+        metrics = {f"{name}_{metric}": value for metric, value in ndcg(predictions).items()}
         logger.info(metrics)
-        (run_dir / f"{split}_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-        artifacts.append(run_dir / f"{split}_metrics.json")
+        (run_dir / f"{name}_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+        artifacts.append(run_dir / f"{name}_metrics.json")
     logger.info("Predictions written to {}", output)
 
     run_id_file = run_dir / "mlflow_run_id"

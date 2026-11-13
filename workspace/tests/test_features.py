@@ -5,7 +5,7 @@ from catboost_baseline import embedding_features
 
 from ranker.config import load_train_config
 from ranker.data import item_embeddings, partitions, read_feeds
-from ranker.features import build_partition, feature_columns
+from ranker.features import Context, build_partition, feature_columns
 
 DEV = "workspace/config/data/debug.yml"
 TRAINING = "workspace/config/training/catboost/debug.yml"
@@ -20,7 +20,7 @@ def test_candidate_rows_match_feed_lists(val_split):
     path = partitions(val_split)[0]
     feeds = read_feeds(path)
     groups = ["raw", "user_item_embedding"]
-    data = build_partition(path, groups, item_embeddings(val_split))
+    data = build_partition(path, groups, Context(item_embeddings(val_split)))
     assert len(data) == feeds["item_id"].list.len().sum()
     assert data["feed_id"].n_unique() == len(feeds)
     assert data.columns == ["feed_id", "item_id", "target", *feature_columns(groups)[0]]
@@ -31,7 +31,7 @@ def test_embedding_features_match_baseline(val_split):
     path = partitions(val_split)[0]
     feeds = read_feeds(path)
     embeddings = item_embeddings(val_split)
-    ours = build_partition(path, ["user_item_embedding"], embeddings)
+    ours = build_partition(path, ["user_item_embedding"], Context(embeddings))
     reference = (
         embedding_features(feeds.select(pl.struct("user_embedding", "item_id__embedding_idx")).to_series(), embeddings)
         .struct.unnest()
@@ -43,7 +43,7 @@ def test_embedding_features_match_baseline(val_split):
 
 def test_cache_round_trip_and_stale_detection(val_split, tmp_path):
     path = partitions(val_split)[0]
-    embeddings = item_embeddings(val_split)
+    embeddings = Context(item_embeddings(val_split))
     groups = ["raw", "user_item_embedding"]
     uncached = build_partition(path, groups, embeddings)
     written = build_partition(path, groups, embeddings, cache_dir=tmp_path)  # computes and writes

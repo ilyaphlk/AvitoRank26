@@ -41,7 +41,8 @@ class CatBoostModel:
         self.model = CatBoostRanker(**params)
         self.fit_params = fit_params
 
-    def _pool(self, data: pl.DataFrame) -> Pool:
+    def prepare(self, data: pl.DataFrame) -> Pool:
+        """Model-ready copy of a feature frame; the frame can be freed afterwards to save memory."""
         label = data[LABEL].to_numpy() if LABEL in data.columns else None
         return Pool(
             data.select(self.features),
@@ -50,14 +51,14 @@ class CatBoostModel:
             group_id=data["feed_id"].to_numpy(),
         )
 
-    def fit(self, train: pl.DataFrame, val: pl.DataFrame | None = None, log_every: int | None = None) -> dict:
-        eval_set = self._pool(val) if val is not None else None
+    def fit(self, train: Pool, val: Pool | None = None, log_every: int | None = None) -> dict:
+        """train/val: outputs of prepare()."""
         callbacks = [MlflowProgress(log_every)] if log_every else None
-        self.model.fit(self._pool(train), eval_set=eval_set, callbacks=callbacks, **self.fit_params)
+        self.model.fit(train, eval_set=val, callbacks=callbacks, **self.fit_params)
         return {"trees": self.model.tree_count_}
 
     def predict(self, data: pl.DataFrame) -> np.ndarray:
-        return self.model.predict(self._pool(data))
+        return self.model.predict(self.prepare(data))
 
     def save(self, directory: Path) -> None:
         self.model.save_model(str(directory / "model.cbm"))

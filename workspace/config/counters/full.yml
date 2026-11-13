@@ -1,0 +1,15 @@
+# Counter tables for full-data runs: same sources as dev.yml, keeping items of every train partition.
+dir: data/processed/counters
+labelled:
+  - data/raw/train/impressions/*.parquet
+  - data/raw/val/impressions/*.parquet
+histories:
+  - data/raw/train/impressions/*.parquet
+  - data/raw/val/impressions/*.parquet
+  - data/raw/test/impressions/*.parquet
+items:
+  - data/raw/train/impressions/*.parquet
+  - data/raw/val/impressions/*.parquet
+  - data/raw/test/impressions/*.parquet
+lag_days: 3
+smoothing: 10.0

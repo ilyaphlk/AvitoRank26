@@ -19,11 +19,24 @@ class SplitConfig:
 
 
 @dataclass(frozen=True)
+class CountersConfig:
+    """Day-level counter tables built by `python -m ranker.counters` (see ranker/counters.py)."""
+
+    dir: str  # where the tables are written
+    labelled: list[str]  # impressions globs whose targets are counted (CTR, shows)
+    histories: list[str]  # impressions globs whose histories are counted (no labels used)
+    items: list[str]  # impressions globs whose candidate items are kept (bounds table size)
+    lag_days: int = 3  # a row on day d sees counters from days <= d - lag_days (test sees val up to 2-5 days back)
+    smoothing: float = 10.0  # prior strength for smoothed click-over-expected-clicks ratios
+
+
+@dataclass(frozen=True)
 class DataConfig:
     train: SplitConfig
     val: SplitConfig
     test: SplitConfig
     sample_submission: str | None = None  # if set, predictions on test are checked against its keys
+    counters: CountersConfig | None = None  # a counters config, or a path to one
 
 
 @dataclass(frozen=True)
@@ -56,8 +69,9 @@ def build(cls, values: dict):
     hints = typing.get_type_hints(cls)
     kwargs = {}
     for name, value in values.items():
-        hint = hints[name]
-        kwargs[name] = build(hint, value) if dataclasses.is_dataclass(hint) else value
+        # `X | None` fields: build the dataclass X when a value is given
+        nested = [h for h in (hints[name], *typing.get_args(hints[name])) if dataclasses.is_dataclass(h)]
+        kwargs[name] = build(nested[0], value) if nested and value is not None else value
     return cls(**kwargs)
 
 
@@ -75,8 +89,16 @@ def load_train_config(path: str | Path, data_override: str | Path | None = None)
     (as stored in a resolved config). `data_override` replaces it with another data config file."""
     values = read_yaml(path)
     data = data_override or values["data"]
-    values["data"] = read_yaml(data) if isinstance(data, (str, Path)) else data
+    values["data"] = load_data_values(data)
     return build(TrainConfig, values)
+
+
+def load_data_values(data: str | Path | dict) -> dict:
+    """A data config as a dict; a `counters` value that is a path is replaced by that file's contents."""
+    values = read_yaml(data) if isinstance(data, (str, Path)) else dict(data)
+    if isinstance(values.get("counters"), str):
+        values["counters"] = read_yaml(values["counters"])
+    return values
 
 
 def to_dict(config) -> dict:

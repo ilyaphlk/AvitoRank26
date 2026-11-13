@@ -1,0 +1,17 @@
+# Counter tables for local development (python -m ranker.counters --data workspace/config/data/dev.yml).
+# Counts come from ALL labelled data (every train partition + val); only items that appear as candidates in
+# dev train partitions 0-29 (covers dev.yml's 25), val and test are kept, to bound the table size.
+dir: data/dev/processed/counters
+labelled:
+  - data/raw/train/impressions/*.parquet
+  - data/raw/val/impressions/*.parquet
+histories:  # histories need no labels, so test feeds count too (only events from days <= row day - lag are used)
+  - data/raw/train/impressions/*.parquet
+  - data/raw/val/impressions/*.parquet
+  - data/raw/test/impressions/*.parquet
+items:
+  - data/dev/raw/train/full/part-000[0-2]*.parquet
+  - data/raw/val/impressions/*.parquet
+  - data/raw/test/impressions/*.parquet
+lag_days: 3  # test is 2-5 days after the last labelled day (val); train/val rows get the same gap
+smoothing: 10.0
