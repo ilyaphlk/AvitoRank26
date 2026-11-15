@@ -1,0 +1,35 @@
+# dcn_wd05.yml on all 512 train partitions: 1 epoch in chunks of 50 with a rolling cache (next chunk prepared
+# in the background, created caches deleted after use); checkpoint after every chunk (--resume to continue).
+experiment: nn
+data: workspace/config/data/full_train_devval.yml
+feature_groups:
+- raw
+- user_item_embedding
+- history_embedding
+- history_stats
+- history_embedding_v2
+- history_embedding_v3
+- history_sequence
+- feed_context
+model:
+  kind: dcn
+  width: 256
+  cross_layers: 3
+  deep_layers: 2
+  dropout: 0.1
+  input_scale: 0.0442
+  embedding_inputs: true
+training:
+  epochs: 1
+  batch_size: 64
+  learning_rate: 0.001
+  schedule: onecycle
+  warmup_fraction: 0.05
+  weight_decay: 0.05
+  threads: 2
+  seed: 0
+  log_every: 1
+  chunk_partitions: 50
+  rolling_cache: true
+  prepare_workers: 2
+tabular_dtype: float16

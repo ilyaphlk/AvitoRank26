@@ -2,6 +2,7 @@
 val_predictions.parquet), so ranker.compare and holdout checks work unchanged.
 
     python -m ranker.nn.train --config workspace/config/training/nn/dev.yml [--data <data config>]
+    python -m ranker.nn.train --resume <run dir>   # continue from the last checkpoint (after each chunk / epoch)
 """
 
 import copy
@@ -21,8 +22,9 @@ from loguru import logger
 from ranker.config import resolve, to_dict
 from ranker.metrics import ndcg
 from ranker.nn.config import load_nn_config
-from ranker.nn.data import FeedData, load_split, tabular_columns
-from ranker.nn.model import build_model, collate, listwise_loss, size_bucketed_batches
+from ranker.data import partitions
+from ranker.nn.data import FeedData, Prefetcher, feed_counts, load_split, tabular_columns
+from ranker.nn.model import build_model, collate, listwise_loss, n_batches, size_bucketed_batches
 from ranker.tracking import start_run
 from ranker.train import flatten, split_stats, timed
 
@@ -51,96 +53,198 @@ def frame_stats(prefix: str, data: FeedData, rows: slice = slice(None)) -> dict:
 
 
 def split_options(config) -> dict:
-    """load_split arguments for a config: tabular features if any; history only for the transformer."""
+    """load_split arguments for a config: tabular features if any; history only for models that read it."""
     return {"history_length": config.history_length, "feature_groups": config.feature_groups,
-            "counters": config.data.counters, "with_history": config.model.kind == "transformer",
+            "counters": config.data.counters,
+            "with_history": config.model.kind == "transformer" or config.model.history_attention,
             "tabular_dtype": config.tabular_dtype}
 
 
-@click.command()
-@click.option("--config", "config_path", required=True, help="Neural ranker config (YAML).")
-@click.option("--data", "data_path", default=None, help="Data config replacing the one named in the config.")
-def main(config_path: str, data_path: str | None):
-    config = load_nn_config(config_path, data_path)
+def run_sequence(config) -> list[tuple[int, list[Path] | None]]:
+    """(epoch, partition files) in training order. Without chunking: one entry per epoch with files None (the
+    whole train split, loaded once). With chunking: per epoch, the partitions shuffled (seeded) into chunks."""
     t = config.training
+    if not t.chunk_partitions:
+        return [(epoch, None) for epoch in range(1, t.epochs + 1)]
+    files = partitions(config.data.train)
+    rng = np.random.default_rng(t.seed + 1)
+    sequence = []
+    for epoch in range(1, t.epochs + 1):
+        order = rng.permutation(len(files))
+        for start in range(0, len(files), t.chunk_partitions):
+            sequence.append((epoch, sorted(files[i] for i in order[start : start + t.chunk_partitions])))
+    return sequence
+
+
+def last_of_epoch(sequence: list, i: int) -> bool:
+    return i + 1 == len(sequence) or sequence[i + 1][0] != sequence[i][0]
+
+
+@click.command()
+@click.option("--config", "config_path", default=None, help="Neural ranker config (YAML).")
+@click.option("--data", "data_path", default=None, help="Data config replacing the one named in the config.")
+@click.option("--resume", "resume_dir", default=None, help="Run directory to continue from its last checkpoint.")
+@click.option("--stop-after-chunks", type=int, default=None, help="Stop (resumably) after this many chunks.")
+def main(config_path: str | None, data_path: str | None, resume_dir: str | None, stop_after_chunks: int | None):
+    if (config_path is None) == (resume_dir is None):
+        raise click.UsageError("Give either --config (new run) or --resume (continue a run)")
+    if resume_dir:
+        run_dir = Path(resume_dir).resolve()
+        config = load_nn_config(run_dir / "config.yaml")
+        run_name, run_id = run_dir.name, (run_dir / "mlflow_run_id").read_text().strip()
+    else:
+        config = load_nn_config(config_path, data_path)
+        run_name, run_id = f"{Path(config_path).stem}-{datetime.now():%Y%m%d-%H%M%S}", None
+        run_dir = resolve(config.output_dir) / config.experiment / run_name
+        run_dir.mkdir(parents=True)
+        (run_dir / "config.yaml").write_text(yaml.safe_dump(to_dict(config), sort_keys=False))
+    t = config.training
+    if t.rolling_cache and not t.chunk_partitions:
+        raise ValueError("rolling_cache needs chunk_partitions")
     torch.manual_seed(t.seed)
     torch.set_num_threads(t.threads)
-    rng = np.random.default_rng(t.seed)
-    run_name = f"{Path(config_path).stem}-{datetime.now():%Y%m%d-%H%M%S}"
-    run_dir = resolve(config.output_dir) / config.experiment / run_name
-    run_dir.mkdir(parents=True)
-    (run_dir / "config.yaml").write_text(yaml.safe_dump(to_dict(config), sort_keys=False))
     logger.info("Run directory: {}", run_dir)
 
     mlflow.set_experiment(config.experiment)
-    with start_run(run_name, config.system_metrics) as run:
-        (run_dir / "mlflow_run_id").write_text(run.info.run_id)
-        mlflow.log_params(flatten(to_dict(config)))
+    with start_run(run_name, config.system_metrics, run_id) as run:
+        options = split_options(config)
+        sequence = run_sequence(config)
+        model = build_model(config.model, config.history_length, len(tabular_columns(config.feature_groups)))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=t.learning_rate, weight_decay=t.weight_decay)
         timings = {}
         with timed("data", timings):
-            val = load_split(config.data.val, **split_options(config))
-            # train_on_val: val is written into the train arrays directly (concatenating afterwards briefly
-            # held two copies of the train data: 15 GB at 50 partitions).
-            train = load_split(config.data.train, **split_options(config),
-                               negative_fraction=config.negative_fraction, negative_seed=config.negative_seed,
-                               extra=val if config.train_on_val else None)
-        own_rows = len(train.arrays["item_id"]) - (len(val.arrays["item_id"]) if config.train_on_val else 0)
-        metrics = {**frame_stats("train", train, slice(0, own_rows)), **frame_stats("val", val)}
-
-        model = build_model(config.model, config.history_length, len(tabular_columns(config.feature_groups)))
-        if config.feature_groups:
-            model.normalize.fit(train.arrays["tabular"], seed=t.seed)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=t.learning_rate, weight_decay=t.weight_decay)
-        metrics["parameters"] = sum(p.numel() for p in model.parameters())
-        sizes = np.diff(train.arrays["offsets"])
-        steps_per_epoch = len(size_bucketed_batches(sizes, t.batch_size, np.random.default_rng(0)))
+            val = load_split(config.data.val, **options)
+            whole = None  # the whole train split, when not chunked (loaded once, kept for every epoch)
+            if not t.chunk_partitions:
+                whole = load_split(config.data.train, **options, negative_fraction=config.negative_fraction,
+                                   negative_seed=config.negative_seed, extra=val if config.train_on_val else None)
+        if whole is not None:
+            own_rows = len(whole.arrays["item_id"]) - (len(val.arrays["item_id"]) if config.train_on_val else 0)
+            metrics = frame_stats("train", whole, slice(0, own_rows))
+            epoch_batches = [n_batches(whole.n_feeds, t.batch_size)] * t.epochs
+        else:
+            counts = dict(zip(partitions(config.data.train), feed_counts(partitions(config.data.train))))
+            metrics = {"train_feeds": sum(counts.values()), "train_partitions": len(counts)}
+            epoch_batches = [n_batches(sum(counts[f] for f in files)
+                                       + (val.n_feeds if config.train_on_val and last_of_epoch(sequence, i) else 0),
+                                       t.batch_size) for i, (_, files) in enumerate(sequence)]
+        metrics |= frame_stats("val", val) | {"parameters": sum(p.numel() for p in model.parameters())}
         if t.schedule == "onecycle":
             scheduler = torch.optim.lr_scheduler.OneCycleLR(
-                optimizer, max_lr=t.learning_rate, total_steps=t.epochs * steps_per_epoch,
+                optimizer, max_lr=t.learning_rate, total_steps=sum(epoch_batches),
                 pct_start=t.warmup_fraction, anneal_strategy="cos")
         elif t.schedule == "constant":
             scheduler = None
         else:
             raise ValueError(f"Unknown schedule {t.schedule!r}")
-        best = {"ndcg": -1.0, "epoch": 0, "state": None}
-        step = 0
-        with timed("fit", timings):
-            for epoch in range(1, t.epochs + 1):
-                model.train()
-                started, losses = time.perf_counter(), []
-                for feeds in size_bucketed_batches(sizes, t.batch_size, rng):
-                    batch = collate(train, feeds)
-                    loss = listwise_loss(model(batch), batch["target"])
-                    optimizer.zero_grad()
-                    loss.backward()
-                    optimizer.step()
-                    if scheduler is not None:
-                        scheduler.step()
-                    losses.append(loss.item())
-                    step += 1
-                    if step % t.log_every == 0:  # asynchronous: logging does not slow down training
-                        mlflow.log_metrics(
-                            {"train_loss": float(np.mean(losses[-t.log_every:])),
-                             "learning_rate": optimizer.param_groups[0]["lr"],
-                             "feeds_per_second": len(losses) * t.batch_size / (time.perf_counter() - started)},
-                            step=step,
-                            synchronous=False,
-                        )
-                epoch_metrics = {"epoch_train_loss": float(np.mean(losses)),
-                                 "epoch_seconds": time.perf_counter() - started}
-                if not config.train_on_val:
-                    epoch_metrics |= {f"epoch_val_{k}": v
-                                      for k, v in ndcg(predictions_frame(val, predict_scores(model, val))).items()}
-                    if epoch_metrics["epoch_val_ndcg"] > best["ndcg"]:
-                        best = {"ndcg": epoch_metrics["epoch_val_ndcg"], "epoch": epoch,
-                                "state": copy.deepcopy(model.state_dict())}
-                mlflow.log_metrics(epoch_metrics, step=epoch)
-                torch.save(model.state_dict(), run_dir / "last.pt")
-                logger.info("epoch {}: {}", epoch, epoch_metrics)
+
+        # Training state; a checkpoint after every chunk holds all of it.
+        state = {"next": 0, "step": 0, "losses": [], "epoch_seconds": 0.0, "fitted": False,
+                 "best": {"ndcg": -1.0, "epoch": 0, "state": None}, "rng": np.random.default_rng(t.seed).bit_generator.state}
+        checkpoint_path = run_dir / "checkpoint.pt"
+        if resume_dir:
+            checkpoint = torch.load(checkpoint_path, weights_only=False)
+            model.load_state_dict(checkpoint.pop("model"))
+            optimizer.load_state_dict(checkpoint.pop("optimizer"))
+            if scheduler is not None:
+                scheduler.load_state_dict(checkpoint.pop("scheduler"))
+            torch.set_rng_state(checkpoint.pop("torch_rng"))
+            state = checkpoint
+            logger.info("Resuming at chunk {}/{} (step {})", state["next"] + 1, len(sequence), state["step"])
+        else:
+            mlflow.log_params(flatten(to_dict(config)))
+            (run_dir / "mlflow_run_id").write_text(run.info.run_id)
+            if config.init_from:
+                model.load_state_dict(torch.load(resolve(config.init_from) / "model.pt"))
+                state["fitted"] = True  # keep the initial model's normalizer
+        rng = np.random.default_rng()
+        rng.bit_generator.state = state["rng"]
+
+        prefetcher = None
+        if t.rolling_cache:
+            prefetcher = Prefetcher(config.data.train, config.history_length, config.feature_groups,
+                                    config.data.counters, t.prepare_workers)
+        try:
+            with timed("fit", timings):
+                chunks_done = 0
+                for i in range(state["next"], len(sequence)):
+                    epoch, files = sequence[i]
+                    last = last_of_epoch(sequence, i)
+                    started = time.perf_counter()
+                    if files is None:
+                        data = whole
+                    else:
+                        if prefetcher:
+                            prefetcher.wait(files)
+                            if i + 1 < len(sequence):
+                                prefetcher.start(sequence[i + 1][1])
+                            else:  # nothing left to prepare: free the workers' memory (~2 GB each) for the last chunk
+                                prefetcher.close()
+                        data = load_split(config.data.train, **options, negative_fraction=config.negative_fraction,
+                                          negative_seed=config.negative_seed, files=files,
+                                          extra=val if config.train_on_val and last else None)
+                    if config.feature_groups and not state["fitted"]:  # first train data seen: fit the normalizer
+                        model.normalize.fit(data.arrays["tabular"], seed=t.seed)
+                        state["fitted"] = True
+                    model.train()
+                    losses = []
+                    for feeds in size_bucketed_batches(np.diff(data.arrays["offsets"]), t.batch_size, rng):
+                        batch = collate(data, feeds)
+                        loss = listwise_loss(model(batch), batch["target"])
+                        optimizer.zero_grad()
+                        loss.backward()
+                        optimizer.step()
+                        if scheduler is not None:
+                            scheduler.step()
+                        losses.append(loss.item())
+                        state["step"] += 1
+                        if state["step"] % t.log_every == 0:  # asynchronous: logging does not slow down training
+                            mlflow.log_metrics(
+                                {"train_loss": float(np.mean(losses[-t.log_every:])),
+                                 "learning_rate": optimizer.param_groups[0]["lr"],
+                                 "feeds_per_second": len(losses) * t.batch_size / (time.perf_counter() - started)},
+                                step=state["step"], synchronous=False)
+                    state["losses"] += losses
+                    if files is not None:
+                        del data
+                        if prefetcher:
+                            prefetcher.release(files, keep=sequence[i + 1][1] if i + 1 < len(sequence) else [])
+                        chunk_metrics = {"chunk_train_loss": float(np.mean(losses))}
+                        if not config.train_on_val:
+                            chunk_metrics |= {f"chunk_val_{k}": v for k, v in
+                                              ndcg(predictions_frame(val, predict_scores(model, val))).items()}
+                        mlflow.log_metrics(chunk_metrics, step=i + 1)
+                        logger.info("chunk {}/{} (epoch {}): {}", i + 1, len(sequence), epoch, chunk_metrics)
+                    state["epoch_seconds"] += time.perf_counter() - started
+                    if last:
+                        epoch_metrics = {"epoch_train_loss": float(np.mean(state["losses"])),
+                                         "epoch_seconds": state["epoch_seconds"]}
+                        if not config.train_on_val:
+                            epoch_metrics |= {f"epoch_val_{k}": v for k, v in
+                                              ndcg(predictions_frame(val, predict_scores(model, val))).items()}
+                            if epoch_metrics["epoch_val_ndcg"] > state["best"]["ndcg"]:
+                                state["best"] = {"ndcg": epoch_metrics["epoch_val_ndcg"], "epoch": epoch,
+                                                 "state": copy.deepcopy(model.state_dict())}
+                        mlflow.log_metrics(epoch_metrics, step=epoch)
+                        torch.save(model.state_dict(), run_dir / "last.pt")
+                        logger.info("epoch {}: {}", epoch, epoch_metrics)
+                        state["losses"], state["epoch_seconds"] = [], 0.0
+                    state["next"], state["rng"] = i + 1, rng.bit_generator.state
+                    if files is not None or last:
+                        torch.save({**state, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                                    "scheduler": scheduler.state_dict() if scheduler is not None else None,
+                                    "torch_rng": torch.get_rng_state()}, checkpoint_path)
+                    chunks_done += 1
+                    if stop_after_chunks and chunks_done >= stop_after_chunks and i + 1 < len(sequence):
+                        logger.info("Stopped after {} chunks; continue with --resume {}", chunks_done, run_dir)
+                        return
+        finally:
+            if prefetcher:
+                prefetcher.close()
 
         if not config.train_on_val:  # keep the epoch with the best val NDCG (val doubles as the selection set)
-            model.load_state_dict(best["state"])
-            metrics["best_epoch"] = best["epoch"]
+            model.load_state_dict(state["best"]["state"])
+            metrics["best_epoch"] = state["best"]["epoch"]
         torch.save(model.state_dict(), run_dir / "model.pt")
         if not config.train_on_val:
             with timed("predict_val", timings):

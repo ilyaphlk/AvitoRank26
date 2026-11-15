@@ -62,6 +62,12 @@ def size_bucketed_batches(sizes: np.ndarray, batch_size: int, rng: np.random.Gen
     return [batches[i] for i in rng.permutation(len(batches))]
 
 
+def n_batches(n_feeds: int, batch_size: int, chunk_batches: int = 50) -> int:
+    """len(size_bucketed_batches(...)) for n_feeds feeds, without the sizes (for schedules over unloaded chunks)."""
+    step = batch_size * chunk_batches
+    return (n_feeds // step) * chunk_batches + -(-(n_feeds % step) // batch_size)
+
+
 def encoder(width: int, heads: int, layers: int, dropout: float) -> nn.TransformerEncoder:
     layer = nn.TransformerEncoderLayer(width, heads, 2 * width, dropout, batch_first=True, norm_first=True)
     return nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
@@ -214,11 +220,51 @@ class CrossLayer(nn.Module):
 CATEGORY_DIM, EMBEDDING_DIM = 16, 32  # dcn: category embedding size; item/user embedding projection size
 
 
+class HistoryAttention(nn.Module):
+    """DIN-style target attention: each candidate weights its feed's history events by a small MLP over
+    [event, candidate, event - candidate, event * candidate] and gets the weighted mean of the events.
+    Events: item embedding + category, event type, source and position embeddings; the candidate query uses the
+    same item projection and category table. Returns [feeds, candidates, EMBEDDING_DIM + 1]: the summary and a
+    has-history flag (summary 0 for feeds without valid events)."""
+
+    def __init__(self, config: NNModelConfig, history_length: int, hidden: int = 64):
+        super().__init__()
+        d = EMBEDDING_DIM
+        self.scale = config.input_scale
+        self.item = nn.Linear(128, d)
+        self.category = nn.Embedding(N_CATEGORIES, d)
+        self.event_type = nn.Embedding(N_TYPES, d)
+        self.event_source = nn.Embedding(N_SOURCES, d)
+        self.position = nn.Embedding(history_length, d)
+        for table in (self.category, self.event_type, self.event_source, self.position):
+            nn.init.normal_(table.weight, std=0.02)
+        # Linear([e, q, e - q, e * q]) split into its parts, so the [F, C, H, .] tensor is built only once.
+        self.from_event = nn.Linear(d, hidden)
+        self.from_query = nn.Linear(d, hidden, bias=False)
+        self.from_product = nn.Linear(d, hidden, bias=False)
+        self.weight = nn.Linear(hidden, 1)
+
+    def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        positions = torch.arange(batch["history_type"].shape[1])
+        events = (self.item(batch["history_embedding"].float() * self.scale) + self.category(batch["history_category"])
+                  + self.event_type(batch["history_type"]) + self.event_source(batch["history_source"])
+                  + self.position(positions)[None])  # [F, H, d]
+        query = self.item(batch["embedding"].float() * self.scale) + self.category(batch["category"])  # [F, C, d]
+        hidden = torch.relu(self.from_event(events)[:, None] + self.from_query(query)[:, :, None]
+                            + self.from_product(events[:, None] * query[:, :, None]))  # [F, C, H, hidden]
+        valid = batch["history_valid"][:, None, :]  # [F, 1, H]
+        logits = self.weight(hidden).squeeze(-1).masked_fill(~valid, float("-inf"))
+        has_history = valid.any(-1, keepdim=True)  # [F, 1, 1]
+        weights = torch.where(has_history, torch.softmax(logits, dim=-1), torch.zeros_like(logits)).nan_to_num(0.0)
+        summary = weights @ events  # [F, C, d]
+        return torch.cat([summary, has_history.float().expand(-1, query.shape[1], -1)], dim=-1)
+
+
 class DCN(nn.Module):
     """Stacked DCN-v2 scoring each candidate on its own (tabular features, category, optionally the item and
-    user embeddings); trained listwise like the transformer ranker."""
+    user embeddings and an attention summary of the history); trained listwise like the transformer ranker."""
 
-    def __init__(self, config: NNModelConfig, n_tabular: int):
+    def __init__(self, config: NNModelConfig, n_tabular: int, history_length: int = 0):
         super().__init__()
         self.config = config
         self.normalize = Normalizer(n_tabular)
@@ -228,6 +274,9 @@ class DCN(nn.Module):
             self.item = nn.Linear(128, EMBEDDING_DIM)
             self.user = nn.Linear(128, EMBEDDING_DIM)
             d += 2 * EMBEDDING_DIM
+        if config.history_attention:
+            self.history = HistoryAttention(config, history_length)
+            d += EMBEDDING_DIM + 1
         self.cross = nn.ModuleList(CrossLayer(d) for _ in range(config.cross_layers))
         deep, width = [], d
         for _ in range(config.deep_layers):
@@ -242,6 +291,8 @@ class DCN(nn.Module):
             scale = self.config.input_scale
             user = self.user(batch["user"].float() * scale)[:, None].expand(-1, batch["category"].shape[1], -1)
             inputs += [self.item(batch["embedding"].float() * scale), user]
+        if self.config.history_attention:
+            inputs.append(self.history(batch))
         x0 = x = torch.cat(inputs, dim=-1)
         for layer in self.cross:
             x = layer(x0, x)
@@ -255,7 +306,7 @@ def build_model(config: NNModelConfig, history_length: int, n_tabular: int) -> n
     if config.kind == "dcn":
         if not n_tabular:
             raise ValueError("The dcn model needs tabular features: set feature_groups in the config")
-        return DCN(config, n_tabular)
+        return DCN(config, n_tabular, history_length)
     raise ValueError(f"Unknown model kind {config.kind!r}")
 
 

@@ -122,6 +122,7 @@ def test_similarity_inputs_match_reference(val_data):
 
 
 DCN_CONFIG = "workspace/config/training/nn/dcn_debug.yml"
+HATT_CONFIG = "workspace/config/training/nn/dcn_hatt_debug.yml"
 
 
 def test_tabular_rows_match_feature_frame():
@@ -176,11 +177,12 @@ def test_dcn_scores_each_candidate_on_its_own():
     assert torch.isinf(batched[0, sizes[feeds[0]]:]).all()
 
 
-def test_dcn_train_then_predict(tmp_path, monkeypatch):
+@pytest.mark.parametrize("config_path", [DCN_CONFIG, HATT_CONFIG])
+def test_dcn_train_then_predict(tmp_path, monkeypatch, config_path):
     from ranker.nn import predict, train
 
     monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
-    config = read_yaml(DCN_CONFIG) | {"output_dir": str(tmp_path / "experiments")}
+    config = read_yaml(config_path) | {"output_dir": str(tmp_path / "experiments")}
     path = tmp_path / "dcn.yml"
     path.write_text(yaml.safe_dump(config))
     train.main(["--config", str(path)], standalone_mode=False)
@@ -240,3 +242,38 @@ def test_extra_feeds_are_appended_in_place():
             np.testing.assert_array_equal(np.diff(values), np.r_[np.diff(train.arrays[name]), np.diff(val.arrays[name])])
         else:
             np.testing.assert_array_equal(values, np.concatenate([train.arrays[name], val.arrays[name]]))
+
+
+def test_history_attention_masks_padding_and_handles_empty_histories():
+    from ranker.nn.model import DCN
+
+    config = load_nn_config(HATT_CONFIG)
+    data = load_split(config.data.val, H, config.feature_groups)
+    torch.manual_seed(0)
+    model = DCN(config.model, data.arrays["tabular"].shape[1], H)
+    model.normalize.fit(data.arrays["tabular"])
+    model.eval()
+    n_events = data.arrays["history_valid"].sum(1)
+    short = int(np.flatnonzero((n_events > 0) & (n_events < H))[0])
+    empty = np.flatnonzero(n_events == 0)
+    sizes = np.diff(data.arrays["offsets"])
+    with torch.no_grad():
+        batch = collate(data, np.array([short]))
+        alone = model(batch)[0]
+        # Content of padded history slots must not matter.
+        pad = ~batch["history_valid"]
+        batch["history_embedding"][pad] = 100
+        batch["history_category"][pad], batch["history_type"][pad], batch["history_source"][pad] = 7, 3, 2
+        torch.testing.assert_close(model(batch)[0], alone)
+        # Batched with another feed: same scores.
+        batched = model(collate(data, np.array([short, int(np.argmax(sizes))])))[0, : sizes[short]]
+        torch.testing.assert_close(batched, alone[: sizes[short]], rtol=1e-4, atol=1e-5)
+        if len(empty):  # a feed without history: finite scores, zero summary
+            batch = collate(data, empty[:1])
+            assert torch.isfinite(model(batch)[0, : sizes[empty[0]]]).all()
+            assert (model.history(batch)[0, : sizes[empty[0]]] == 0).all()
+        else:  # the debug partition may have none: blank one feed's history instead
+            batch = collate(data, np.array([short]))
+            batch["history_valid"][:] = False
+            assert torch.isfinite(model(batch)[0, : sizes[short]]).all()
+            assert (model.history(batch) == 0).all()

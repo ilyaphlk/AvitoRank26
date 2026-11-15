@@ -10,6 +10,8 @@ type and source; `history_valid` marks real events, newest first).
 
 import os
 import shutil
+from concurrent.futures import Future, ProcessPoolExecutor
+from multiprocessing import get_context
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,7 +23,7 @@ from loguru import logger
 from ranker.config import CountersConfig, SplitConfig, resolve
 from ranker.counters import load_tables
 from ranker.data import explode_candidates, gather_embeddings, item_embeddings, partitions, read_feeds
-from ranker.features import GROUPS, Context, build_partition, feature_columns, subsample_negatives
+from ranker.features import GROUPS, Context, build_partition, feature_columns, group_cache_path, subsample_negatives
 
 VERSION = 1
 CANDIDATE_ARRAYS = ["feed_id", "item_id", "embedding", "floats", "category", "has_embedding", "target"]
@@ -140,14 +142,15 @@ def kept_rows(part: dict, fraction: float, seed: int) -> np.ndarray | None:
 def load_split(split: SplitConfig, history_length: int, feature_groups: list[str] = (),
                counters: CountersConfig | None = None, with_history: bool = True,
                tabular_dtype: str = "float32", negative_fraction: float = 1.0, negative_seed: int = 0,
-               extra: FeedData | None = None) -> FeedData:
+               extra: FeedData | None = None, files: list[Path] | None = None) -> FeedData:
     """with_history=False leaves out the history arrays (the largest part; models that do not attend to the
     history need not hold them). With feature_groups, arrays["tabular"] holds their non-categorical columns.
     negative_fraction < 1 keeps every positive and that share of the negatives (for training data).
     extra: feeds appended after the split's own (e.g. val for train_on_val), in the same arrays.
+    files: only these partitions of the split (a chunk); default all.
     Every array is written partition by partition into one preallocated array (no second copy at the peak)."""
     embeddings = item_embeddings(split)
-    files = partitions(split)
+    files = partitions(split) if files is None else files
     parts, keeps, sizes = [], [], []
     for i, path in enumerate(files, 1):
         part = load_partition(split, path, history_length, embeddings)
@@ -189,6 +192,74 @@ def load_split(split: SplitConfig, history_length: int, feature_groups: list[str
     arrays["offsets"] = np.r_[0, np.cumsum(sizes)].astype(np.int64)
     logger.info("{}: {} files, {} feeds, {} candidates", split.impressions, len(files), len(sizes), len(arrays["item_id"]))
     return FeedData(arrays)
+
+
+def feed_counts(files: list[Path]) -> list[int]:
+    """Feeds per partition file, from the parquet metadata (no data read)."""
+    return [pl.scan_parquet(f).select(pl.len()).collect().item() for f in files]
+
+
+def prepare_partition_caches(split: SplitConfig, path: Path, history_length: int, feature_groups: list[str],
+                             counters: CountersConfig | None) -> list[Path]:
+    """Fill the feature and NN-array caches of one partition; return the cache paths this call created."""
+    cache_dir = resolve(split.cache_dir)
+    targets = [group_cache_path(path, g, cache_dir) for g in feature_groups] + [partition_dir(split, path, history_length)]
+    missing = [t for t in targets if t is not None and not t.exists()]
+    if missing:
+        embeddings = item_embeddings(split)
+        if feature_groups:
+            needs_counters = any(GROUPS[g].needs_counters for g in feature_groups)
+            build_partition(path, list(feature_groups), Context(embeddings, load_tables(counters) if needs_counters else None),
+                            cache_dir)
+        load_partition(split, path, history_length, embeddings)
+    return missing
+
+
+def die_with_parent() -> None:
+    """Worker initializer: the kernel kills this process when its parent dies (Linux), so a crashed or OOM-killed
+    trainer leaves no orphan workers writing untracked caches."""
+    import ctypes
+    import signal
+
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  # 1 = PR_SET_PDEATHSIG
+
+
+class Prefetcher:
+    """Rolling cache: prepares the caches of upcoming partitions in background processes and deletes the caches
+    it created once they are used (caches that existed before are never deleted)."""
+
+    def __init__(self, split: SplitConfig, history_length: int, feature_groups: list[str],
+                 counters: CountersConfig | None, workers: int):
+        self.args = (split, history_length, list(feature_groups), counters)
+        self.root = resolve(split.cache_dir).resolve()
+        os.environ["POLARS_MAX_THREADS"] = "1"  # read by the spawned workers: one core each
+        self.pool = ProcessPoolExecutor(workers, mp_context=get_context("spawn"), initializer=die_with_parent)
+        self.pending: dict[Path, Future] = {}
+        self.created: dict[Path, list[Path]] = {}
+
+    def start(self, files: list[Path]) -> None:
+        for f in files:
+            if f not in self.pending:
+                self.pending[f] = self.pool.submit(prepare_partition_caches, *self.args[:1], f, *self.args[1:])
+
+    def wait(self, files: list[Path]) -> None:
+        self.start(files)
+        for f in files:
+            self.created[f] = self.created.get(f, []) + self.pending.pop(f).result()
+
+    def release(self, files: list[Path], keep: list[Path] = ()) -> None:
+        """Delete the caches created for `files`, except for partitions also in `keep` (used next)."""
+        for f in files:
+            if f in keep:
+                continue
+            for target in self.created.pop(f, []):
+                target = target.resolve()
+                if not target.is_relative_to(self.root):  # never delete outside the split's cache dir
+                    raise ValueError(f"Refusing to delete {target}: outside {self.root}")
+                shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        self.pool.shutdown(cancel_futures=True)
 
 
 @click.command()

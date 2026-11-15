@@ -568,16 +568,21 @@ def compute_group(
     return result
 
 
+def group_cache_path(path: Path, name: str, cache_dir: Path | None) -> Path | None:
+    """Where a feature group of one partition is cached (None: not cached)."""
+    group = GROUPS[name]
+    if cache_dir is None or group.compute is None or not group.cacheable:
+        return None
+    return cache_dir / name / f"v{group.version}" / path.name
+
+
 def build_partition(path: Path, groups: list[str], context: Context, cache_dir: Path | None = None) -> pl.DataFrame:
     """Candidate rows with features for one impressions partition file."""
     feeds = read_feeds(path)
     candidates = explode_candidates(feeds)
     for name in groups:
-        group = GROUPS[name]
-        if group.compute is not None:
-            cached = cache_dir and group.cacheable
-            cache_file = cache_dir / name / f"v{group.version}" / path.name if cached else None
-            candidates = compute_group(name, feeds, candidates, context, cache_file)
+        if GROUPS[name].compute is not None:
+            candidates = compute_group(name, feeds, candidates, context, group_cache_path(path, name, cache_dir))
     columns, _ = feature_columns(groups)
     label = [LABEL] if LABEL in candidates.columns else []
     return candidates.select(*KEY_COLUMNS, *label, *columns)

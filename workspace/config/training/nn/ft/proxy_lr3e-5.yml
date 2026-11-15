@@ -1,0 +1,35 @@
+# Fine-tune check: dcn_wd05_full model, 1 epoch on dev val (16 partitions), peak lr 3e-5; scored on the holdout.
+experiment: nn_finetune
+data: workspace/config/data/ft_proxy.yml
+feature_groups:
+- raw
+- user_item_embedding
+- history_embedding
+- history_stats
+- history_embedding_v2
+- history_embedding_v3
+- history_sequence
+- feed_context
+model:
+  kind: dcn
+  width: 256
+  cross_layers: 3
+  deep_layers: 2
+  dropout: 0.1
+  input_scale: 0.0442
+  embedding_inputs: true
+training:
+  epochs: 1
+  batch_size: 64
+  learning_rate: 3.0e-05
+  schedule: onecycle
+  warmup_fraction: 0.05
+  weight_decay: 0.05
+  threads: 2
+  seed: 0
+  log_every: 1
+  chunk_partitions: 0
+  rolling_cache: false
+  prepare_workers: 2
+tabular_dtype: float16
+init_from: workspace/experiments/nn/dcn_wd05_full-20261114-040435

@@ -23,6 +23,7 @@ class NNModelConfig:
     cross_layers: int = 3  # dcn, or transformer with cross_head: DCN-v2 cross layers x_{l+1} = x_0 * (W x_l + b) + x_l (full rank)
     deep_layers: int = 2  # dcn: MLP layers stacked on the cross network
     embedding_inputs: bool = True  # dcn: also the item and user embeddings (projected) besides tabular features
+    history_attention: bool = False  # dcn: DIN-style attention of each candidate over its feed's history events
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,11 @@ class NNTrainingConfig:
     log_every: int = 1  # batches between MLflow train-loss logs (1 = every batch; logged asynchronously)
     schedule: str = "constant"  # "constant" or "onecycle" (warmup to learning_rate, then cosine decay)
     warmup_fraction: float = 0.05  # onecycle: share of all steps spent warming up
+    # Chunked training: load and train on this many train partitions at a time (0 = the whole split at once);
+    # chunks are reshuffled every epoch and a resumable checkpoint is written after each.
+    chunk_partitions: int = 0
+    rolling_cache: bool = False  # chunked: prepare the next chunk's caches in the background, delete them after use
+    prepare_workers: int = 2  # rolling_cache: background processes preparing caches
 
 
 @dataclass(frozen=True)
@@ -52,6 +58,9 @@ class NNConfig:
     model: NNModelConfig = field(default_factory=NNModelConfig)
     training: NNTrainingConfig = field(default_factory=NNTrainingConfig)
     output_dir: str = "workspace/experiments"
+    # Start from this run directory's model.pt (weights and fitted normalizer) instead of a fresh model, e.g. to
+    # fine-tune a full-data model on later data.
+    init_from: str | None = None
     train_on_val: bool = False  # final model: fit on train + val for a fixed number of epochs, no val metrics
     system_metrics: bool = True  # MLflow samples CPU / memory / disk / network every 10 s during the run
 
