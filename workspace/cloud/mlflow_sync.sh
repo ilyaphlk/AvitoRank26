@@ -6,7 +6,12 @@ set -uo pipefail
 source "$(dirname "$0")/cloud.env"
 while true; do
   while read -r name id; do
-    [ -n "${id:-}" ] && aws s3 sync "${PREFIX}/mlruns/${id}" "/project/mlflow/runs/${id}" --only-show-errors
+    [ -n "${id:-}" ] || continue
+    aws s3 sync "${PREFIX}/mlruns/${id}" "/project/mlflow/runs/${id}" --only-show-errors
+    # MLflow only accepts run folders that have an artifacts/ subfolder; S3 drops empty folders, so recreate it.
+    for meta in "/project/mlflow/runs/${id}"/*/meta.yaml; do
+      [ -e "${meta}" ] && mkdir -p "$(dirname "${meta}")/artifacts"
+    done
   done < "${EXPERIMENTS_FILE}"
   sleep "${1:-120}"
 done

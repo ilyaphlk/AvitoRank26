@@ -2,7 +2,9 @@
 # Launch a spot worker that runs one job and terminates itself (see worker.sh). Prints the instance id.
 #
 #   launch.sh --type cpu|gpu --name NAME [--cache-down] [--cache-up] [--resume EXPERIMENT/RUN]
-#             [--max-hours H] [--code VERSION] -- COMMAND...
+#             [--max-hours H] [--code VERSION] [--on-demand] -- COMMAND...
+#
+# Spot by default; --on-demand when spot capacity is scarce (about 2.5-3x the price, never reclaimed).
 #
 # COMMAND runs in the project directory with PYTHONPATH and MLFLOW_TRACKING_URI set, e.g.
 #   launch.sh --type cpu --name prepare --cache-up -- python -m ranker.nn.prepare --config ... --workers 14
@@ -11,7 +13,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "${here}/cloud.env"
 
-type="" name="" cache_down=0 cache_up=0 resume="" max_hours="${MAX_HOURS}" code=""
+type="" name="" cache_down=0 cache_up=0 resume="" max_hours="${MAX_HOURS}" code="" market="spot"
 while [ $# -gt 0 ]; do
   case "$1" in
     --type) type="$2"; shift 2 ;;
@@ -21,6 +23,7 @@ while [ $# -gt 0 ]; do
     --resume) resume="$2"; shift 2 ;;
     --max-hours) max_hours="$2"; shift 2 ;;
     --code) code="$2"; shift 2 ;;
+    --on-demand) market="on-demand"; shift ;;
     --) shift; break ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -47,9 +50,12 @@ trap 'rm -f "${userdata}"' EXIT
   cat "${here}/worker.sh"
 } > "${userdata}"
 
+spot_options=()
+[ "${market}" = spot ] && spot_options=(--instance-market-options \
+  'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
 id=$(aws ec2 run-instances --image-id "${ami}" --instance-type "${itype}" --count 1 \
   --iam-instance-profile "Name=${INSTANCE_PROFILE}" \
-  --instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}' \
+  ${spot_options[@]+"${spot_options[@]}"} \
   --instance-initiated-shutdown-behavior terminate \
   --metadata-options 'HttpTokens=required,HttpEndpoint=enabled' \
   --block-device-mappings "DeviceName=${root_device},Ebs={VolumeSize=${root_gb},VolumeType=gp3,DeleteOnTermination=true}" \
@@ -58,4 +64,4 @@ id=$(aws ec2 run-instances --image-id "${ami}" --instance-type "${itype}" --coun
   ${SUBNET_ID:+--subnet-id "${SUBNET_ID}"} \
   --query 'Instances[0].InstanceId' --output text)
 echo "${id}"
-echo "launched ${itype} spot (${name}, code ${code}, cap ${max_hours} h); logs: workspace/cloud/logs.sh ${id}" >&2
+echo "launched ${itype} ${market} (${name}, code ${code}, cap ${max_hours} h); logs: workspace/cloud/logs.sh ${id}" >&2

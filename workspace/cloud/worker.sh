@@ -8,6 +8,7 @@ exec > >(tee -a /var/log/ranker-job.log) 2>&1
 echo "== job ${JOB_NAME} starting $(date -u)"
 shutdown -h "+$((MAX_HOURS * 60))"
 export AWS_DEFAULT_REGION="${REGION}" HOME=/root
+ulimit -n 1048576  # every memory-mapped cache file holds a file handle: 128 partitions x ~15 files > the default 1024
 
 imds() {
   local token
