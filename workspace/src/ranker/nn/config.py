@@ -33,6 +33,8 @@ class NNTrainingConfig:
     learning_rate: float = 1e-3
     weight_decay: float = 1e-4
     threads: int = 2  # 2 was faster than 4 on the 4-core dev machine
+    device: str = "auto"  # "auto" (CUDA if available, else CPU), "cpu" or "cuda"
+    loader_workers: int = 0  # processes assembling batches in parallel (0 = in the training process)
     seed: int = 0
     log_every: int = 1  # batches between MLflow train-loss logs (1 = every batch; logged asynchronously)
     schedule: str = "constant"  # "constant" or "onecycle" (warmup to learning_rate, then cosine decay)

@@ -1,6 +1,7 @@
 """Chunked training of the neural ranker: schedule, resumable checkpoints, rolling cache."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -166,3 +167,51 @@ def test_rolling_cache_training_cleans_up_its_caches(tmp_path, monkeypatch):
     assert json.loads((run_dir / "metrics.json").read_text())["val_ndcg"] > 0.3
     leftovers = [p for p in (tmp_path / "cache").rglob("*") if p.is_file()]
     assert leftovers == []  # every cache the run created was deleted after use
+
+
+def train_debug_dcn(tmp_path, monkeypatch, name: str, **training) -> Path:
+    from ranker.nn import train
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+    config = read_yaml(DCN_CONFIG) | {"output_dir": str(tmp_path / "experiments"), "experiment": name}
+    config["training"] = config["training"] | {"threads": 1} | training
+    (tmp_path / f"{name}.yml").write_text(yaml.safe_dump(config))
+    train.main(["--config", str(tmp_path / f"{name}.yml")], standalone_mode=False)
+    (run_dir,) = (tmp_path / "experiments" / name).iterdir()
+    return run_dir
+
+
+def test_parallel_batch_loading_gives_the_same_model(tmp_path, monkeypatch):
+    serial = train_debug_dcn(tmp_path, monkeypatch, "serial", loader_workers=0)
+    parallel = train_debug_dcn(tmp_path, monkeypatch, "parallel", loader_workers=2)
+    a, b = torch.load(serial / "model.pt"), torch.load(parallel / "model.pt")
+    assert all(torch.equal(a[k], b[k]) for k in a)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (runs on the cloud GPU worker)")
+def test_train_and_predict_on_gpu(tmp_path, monkeypatch):
+    from ranker.nn import predict
+
+    run_dir = train_debug_dcn(tmp_path, monkeypatch, "gpu", device="cuda", loader_workers=2)
+    metrics = json.loads((run_dir / "metrics.json").read_text())
+    assert metrics["val_ndcg"] > 0.33
+    predict.main(["--run-dir", str(run_dir), "--split", "val"], standalone_mode=False)
+    reproduced = json.loads((run_dir / "val_metrics.json").read_text())
+    assert reproduced["val_ndcg"] == pytest.approx(metrics["val_ndcg"], abs=1e-5)
+
+
+def test_prepare_builds_every_cache_once(tmp_path):
+    from ranker.nn.data import load_split
+    from ranker.nn.prepare import prepare_split
+
+    data = read_yaml("workspace/config/data/debug.yml")
+    data["train"] |= {"max_partitions": 2, "cache_dir": str(tmp_path / "cache")}
+    (tmp_path / "data.yml").write_text(yaml.safe_dump(data))
+    config = read_yaml(DCN_CONFIG) | {"data": str(tmp_path / "data.yml"), "feature_groups": ["raw", "user_item_embedding"]}
+    (tmp_path / "c.yml").write_text(yaml.safe_dump(config))
+    config = load_nn_config(tmp_path / "c.yml")
+    split = config.data.train
+    assert prepare_split(split, config.history_length, config.feature_groups, None, workers=2) == 4  # 2 x (features, arrays)
+    assert prepare_split(split, config.history_length, config.feature_groups, None, workers=2) == 0  # all cached
+    data = load_split(split, config.history_length, config.feature_groups)  # reads the caches it built
+    assert data.n_feeds > 0 and data.arrays["tabular"].shape[1] > 0

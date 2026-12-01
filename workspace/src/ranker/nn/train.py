@@ -29,14 +29,49 @@ from ranker.tracking import start_run
 from ranker.train import flatten, split_stats, timed
 
 
+def resolve_device(name: str) -> torch.device:
+    if name == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(name)
+
+
+class BatchSet(torch.utils.data.Dataset):
+    """Batch i = collate(data, feeds of batch i); lets a DataLoader assemble batches in worker processes."""
+
+    def __init__(self, data: FeedData, batches: list[np.ndarray]):
+        self.data, self.batches = data, batches
+
+    def __len__(self) -> int:
+        return len(self.batches)
+
+    def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
+        return collate(self.data, self.batches[i])
+
+
+def iterate_batches(data: FeedData, batches: list[np.ndarray], device: torch.device, workers: int = 0):
+    """Collated batches, in the given order, on `device`. With workers, batches are assembled in background
+    processes (forked: the arrays are shared, not copied) so a GPU is not left waiting for Python."""
+    if workers:
+        loader = torch.utils.data.DataLoader(
+            BatchSet(data, batches), batch_size=None, shuffle=False, num_workers=workers,
+            pin_memory=device.type == "cuda", prefetch_factor=4, multiprocessing_context="fork",
+            generator=torch.Generator())  # own generator: workers would otherwise draw their seed from the global
+                                          # torch RNG and shift dropout, so results would depend on `workers`
+    else:
+        loader = (collate(data, feeds) for feeds in batches)
+    for batch in loader:
+        yield {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+
+
 @torch.no_grad()
-def predict_scores(model: torch.nn.Module, data: FeedData, batch_size: int = 256) -> np.ndarray:
+def predict_scores(model: torch.nn.Module, data: FeedData, batch_size: int = 256, workers: int = 0) -> np.ndarray:
     """Score of every candidate row of data, in row order."""
     model.eval()
+    device = next(model.parameters()).device
     scores = np.empty(len(data.arrays["item_id"]), dtype=np.float32)
-    for feeds in size_bucketed_batches(np.diff(data.arrays["offsets"]), batch_size, rng=None):
-        batch = collate(data, feeds)
-        out, rows = model(batch).numpy(), batch["rows"].numpy()
+    batches = size_bucketed_batches(np.diff(data.arrays["offsets"]), batch_size, rng=None)
+    for batch in iterate_batches(data, batches, device, workers):
+        out, rows = model(batch).cpu().numpy(), batch["rows"].cpu().numpy()
         scores[rows[rows >= 0]] = out[rows >= 0]
     return scores
 
@@ -109,7 +144,8 @@ def main(config_path: str | None, data_path: str | None, resume_dir: str | None,
     with start_run(run_name, config.system_metrics, run_id) as run:
         options = split_options(config)
         sequence = run_sequence(config)
-        model = build_model(config.model, config.history_length, len(tabular_columns(config.feature_groups)))
+        device = resolve_device(t.device)
+        model = build_model(config.model, config.history_length, len(tabular_columns(config.feature_groups))).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=t.learning_rate, weight_decay=t.weight_decay)
         timings = {}
         with timed("data", timings):
@@ -143,19 +179,22 @@ def main(config_path: str | None, data_path: str | None, resume_dir: str | None,
                  "best": {"ndcg": -1.0, "epoch": 0, "state": None}, "rng": np.random.default_rng(t.seed).bit_generator.state}
         checkpoint_path = run_dir / "checkpoint.pt"
         if resume_dir:
-            checkpoint = torch.load(checkpoint_path, weights_only=False)
+            checkpoint = torch.load(checkpoint_path, weights_only=False, map_location=device)
             model.load_state_dict(checkpoint.pop("model"))
             optimizer.load_state_dict(checkpoint.pop("optimizer"))
             if scheduler is not None:
                 scheduler.load_state_dict(checkpoint.pop("scheduler"))
-            torch.set_rng_state(checkpoint.pop("torch_rng"))
+            torch.set_rng_state(checkpoint.pop("torch_rng").cpu())
+            cuda_rng = checkpoint.pop("cuda_rng", None)
+            if cuda_rng is not None and device.type == "cuda":
+                torch.cuda.set_rng_state_all([s.cpu() for s in cuda_rng])
             state = checkpoint
             logger.info("Resuming at chunk {}/{} (step {})", state["next"] + 1, len(sequence), state["step"])
         else:
             mlflow.log_params(flatten(to_dict(config)))
             (run_dir / "mlflow_run_id").write_text(run.info.run_id)
             if config.init_from:
-                model.load_state_dict(torch.load(resolve(config.init_from) / "model.pt"))
+                model.load_state_dict(torch.load(resolve(config.init_from) / "model.pt", map_location=device))
                 state["fitted"] = True  # keep the initial model's normalizer
         rng = np.random.default_rng()
         rng.bit_generator.state = state["rng"]
@@ -188,8 +227,8 @@ def main(config_path: str | None, data_path: str | None, resume_dir: str | None,
                         state["fitted"] = True
                     model.train()
                     losses = []
-                    for feeds in size_bucketed_batches(np.diff(data.arrays["offsets"]), t.batch_size, rng):
-                        batch = collate(data, feeds)
+                    batches = size_bucketed_batches(np.diff(data.arrays["offsets"]), t.batch_size, rng)
+                    for batch in iterate_batches(data, batches, device, t.loader_workers):
                         loss = listwise_loss(model(batch), batch["target"])
                         optimizer.zero_grad()
                         loss.backward()
@@ -212,7 +251,7 @@ def main(config_path: str | None, data_path: str | None, resume_dir: str | None,
                         chunk_metrics = {"chunk_train_loss": float(np.mean(losses))}
                         if not config.train_on_val:
                             chunk_metrics |= {f"chunk_val_{k}": v for k, v in
-                                              ndcg(predictions_frame(val, predict_scores(model, val))).items()}
+                                              ndcg(predictions_frame(val, predict_scores(model, val, workers=t.loader_workers))).items()}
                         mlflow.log_metrics(chunk_metrics, step=i + 1)
                         logger.info("chunk {}/{} (epoch {}): {}", i + 1, len(sequence), epoch, chunk_metrics)
                     state["epoch_seconds"] += time.perf_counter() - started
@@ -221,7 +260,7 @@ def main(config_path: str | None, data_path: str | None, resume_dir: str | None,
                                          "epoch_seconds": state["epoch_seconds"]}
                         if not config.train_on_val:
                             epoch_metrics |= {f"epoch_val_{k}": v for k, v in
-                                              ndcg(predictions_frame(val, predict_scores(model, val))).items()}
+                                              ndcg(predictions_frame(val, predict_scores(model, val, workers=t.loader_workers))).items()}
                             if epoch_metrics["epoch_val_ndcg"] > state["best"]["ndcg"]:
                                 state["best"] = {"ndcg": epoch_metrics["epoch_val_ndcg"], "epoch": epoch,
                                                  "state": copy.deepcopy(model.state_dict())}
@@ -233,7 +272,9 @@ def main(config_path: str | None, data_path: str | None, resume_dir: str | None,
                     if files is not None or last:
                         torch.save({**state, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
                                     "scheduler": scheduler.state_dict() if scheduler is not None else None,
-                                    "torch_rng": torch.get_rng_state()}, checkpoint_path)
+                                    "torch_rng": torch.get_rng_state(),
+                                    "cuda_rng": torch.cuda.get_rng_state_all() if device.type == "cuda" else None},
+                                   checkpoint_path)
                     chunks_done += 1
                     if stop_after_chunks and chunks_done >= stop_after_chunks and i + 1 < len(sequence):
                         logger.info("Stopped after {} chunks; continue with --resume {}", chunks_done, run_dir)
@@ -248,7 +289,7 @@ def main(config_path: str | None, data_path: str | None, resume_dir: str | None,
         torch.save(model.state_dict(), run_dir / "model.pt")
         if not config.train_on_val:
             with timed("predict_val", timings):
-                predictions = predictions_frame(val, predict_scores(model, val))
+                predictions = predictions_frame(val, predict_scores(model, val, workers=t.loader_workers))
             predictions.write_parquet(run_dir / "val_predictions.parquet")
             metrics |= {f"val_{name}": value for name, value in ndcg(predictions).items()}
         metrics |= timings

@@ -189,15 +189,17 @@ class Normalizer(nn.Module):
         any_present = present.any(0)
         lo = torch.where(present, x, torch.inf).min(0).values
         hi = torch.where(present, x, -torch.inf).max(0).values
-        self.log.copy_(any_present & (lo >= 0) & (hi > 2))
-        x = torch.where(self.log, torch.log1p(x.clamp(min=0)), x)
+        # Computed on CPU with local tensors, then copied into the buffers (which may live on a GPU).
+        log = any_present & (lo >= 0) & (hi > 2)
+        x = torch.where(log, torch.log1p(x.clamp(min=0)), x)
         q = torch.from_numpy(np.nanpercentile(x.numpy(), [0.1, 99.9], axis=0).astype(np.float32)).nan_to_num(0.0)
-        self.lo.copy_(q[0]), self.hi.copy_(q[1])
-        x = x.clamp(self.lo, self.hi)
+        x = x.clamp(q[0], q[1])
         count = present.sum(0).clamp(min=1)
         mean = torch.where(present, x, 0).sum(0) / count
         std = (torch.where(present, (x - mean) ** 2, 0).sum(0) / count).sqrt()
-        self.mean.copy_(mean), self.std.copy_(torch.where(std > 1e-6, std, torch.ones_like(std)))
+        for buffer, value in [(self.log, log), (self.lo, q[0]), (self.hi, q[1]), (self.mean, mean),
+                              (self.std, torch.where(std > 1e-6, std, torch.ones_like(std)))]:
+            buffer.copy_(value)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         missing = torch.isnan(x)
@@ -245,7 +247,7 @@ class HistoryAttention(nn.Module):
         self.weight = nn.Linear(hidden, 1)
 
     def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-        positions = torch.arange(batch["history_type"].shape[1])
+        positions = torch.arange(batch["history_type"].shape[1], device=batch["history_type"].device)
         events = (self.item(batch["history_embedding"].float() * self.scale) + self.category(batch["history_category"])
                   + self.event_type(batch["history_type"]) + self.event_source(batch["history_source"])
                   + self.position(positions)[None])  # [F, H, d]
