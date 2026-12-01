@@ -1,0 +1,15 @@
+# Smallest end-to-end data: one partition of each split from data/dev (used by tests).
+train:
+  impressions: data/dev/raw/train/full/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  cache_dir: data/dev/processed/train
+  max_partitions: 1
+val:
+  impressions: data/dev/raw/val/full/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+  max_partitions: 1
+test:
+  impressions: data/dev/raw/test/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/dev/processed/test

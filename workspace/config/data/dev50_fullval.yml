@@ -1,0 +1,18 @@
+# Final-model data: the 50 dev train partitions + all 64 val partitions (train_on_val) and the full test
+# split with the sample submission, so predicting test gives a real submission.
+# Embeddings come from the full split tables (dev partitions are copies of raw ones, so indices match).
+train:
+  impressions: data/dev/raw/train/full/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  max_partitions: 50
+  cache_dir: data/dev/processed/train
+val:
+  impressions: data/raw/val/impressions/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+test:
+  impressions: data/raw/test/impressions/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/processed/test
+counters: workspace/config/counters/dev.yml
+sample_submission: data/raw/sample_submission.parquet

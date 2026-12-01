@@ -1,0 +1,15 @@
+# Fine-tuning check: train = dev val (16 val partitions), val = the 48 holdout val partitions (same period, untouched
+# by the fine-tune), to see whether fine-tuning a full-data model on val-period data helps, and at which rate.
+train:
+  impressions: data/dev/raw/val/full/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+val:
+  impressions: data/dev/raw/val/holdout/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+test:
+  impressions: data/raw/test/impressions/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/processed/test
+sample_submission: data/raw/sample_submission.parquet

@@ -1,0 +1,16 @@
+# dev.yml with 100 train partitions and the full validation split (all 64 val partitions from data/raw).
+# The val cache_dir is shared with dev.yml: dev val files are identical copies with the same names.
+# Embeddings come from the full split tables (dev partitions are copies of raw ones, so indices match).
+train:
+  impressions: data/dev/raw/train/full/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  max_partitions: 100
+  cache_dir: data/dev/processed/train
+val:
+  impressions: data/raw/val/impressions/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+test:
+  impressions: data/dev/raw/test/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/dev/processed/test

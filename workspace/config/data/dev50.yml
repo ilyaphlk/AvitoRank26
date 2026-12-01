@@ -1,0 +1,16 @@
+# Development data (data/dev) with all 50 copied train partitions (needs one-hot categories to fit in RAM),
+# 16 val partitions, 1 test partition.
+# Embeddings come from the full split tables (dev partitions are copies of raw ones, so indices match).
+train:
+  impressions: data/dev/raw/train/full/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  max_partitions: 50
+  cache_dir: data/dev/processed/train
+val:
+  impressions: data/dev/raw/val/full/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+test:
+  impressions: data/dev/raw/test/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/dev/processed/test

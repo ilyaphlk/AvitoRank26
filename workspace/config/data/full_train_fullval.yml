@@ -1,0 +1,16 @@
+# All 512 train partitions + all 64 val partitions (train_on_val: val joins the last chunk), full test.
+# cache_dir of train is the dev train cache: the first 100 raw partitions are the dev copies (same names).
+train:
+  impressions: data/raw/train/impressions/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  cache_dir: data/dev/processed/train
+val:
+  impressions: data/raw/val/impressions/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+test:
+  impressions: data/raw/test/impressions/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/processed/test
+counters: workspace/config/counters/dev.yml
+sample_submission: data/raw/sample_submission.parquet

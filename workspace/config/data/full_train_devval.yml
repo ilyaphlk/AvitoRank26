@@ -1,0 +1,17 @@
+# All 512 train partitions (chunked / rolling-cache training), dev val (16 partitions) for evaluation.
+# cache_dir is the dev train cache: the first 100 raw partitions are the dev copies (same file names), so their
+# caches are reused (and, existing before the run, never deleted by the rolling cache).
+train:
+  impressions: data/raw/train/impressions/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  cache_dir: data/dev/processed/train
+val:
+  impressions: data/dev/raw/val/full/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+test:
+  impressions: data/raw/test/impressions/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/processed/test
+counters: workspace/config/counters/dev.yml
+sample_submission: data/raw/sample_submission.parquet

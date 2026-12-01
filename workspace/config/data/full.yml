@@ -1,0 +1,15 @@
+# All partitions of every split, for the cloud. Local development uses dev.yml.
+train:
+  impressions: data/raw/train/impressions/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  cache_dir: data/processed/train
+val:
+  impressions: data/raw/val/impressions/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/processed/val
+test:
+  impressions: data/raw/test/impressions/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/processed/test
+sample_submission: data/raw/sample_submission.parquet
+counters: workspace/config/counters/full.yml

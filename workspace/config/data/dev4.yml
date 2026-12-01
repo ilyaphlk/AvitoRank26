@@ -1,0 +1,16 @@
+# dev.yml with only 4 train partitions: fast diagnostic runs of the neural ranker.
+# Embeddings come from the full split tables (dev partitions are copies of raw ones, so indices match).
+train:
+  impressions: data/dev/raw/train/full/*.parquet
+  embeddings: data/raw/train/item_embeddings
+  max_partitions: 4
+  cache_dir: data/dev/processed/train
+val:
+  impressions: data/dev/raw/val/full/*.parquet
+  embeddings: data/raw/val/item_embeddings
+  cache_dir: data/dev/processed/val
+test:
+  impressions: data/dev/raw/test/*.parquet
+  embeddings: data/raw/test/item_embeddings
+  cache_dir: data/dev/processed/test
+counters: workspace/config/counters/dev.yml  # counters 0-29 train partitions only
