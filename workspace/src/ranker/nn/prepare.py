@@ -14,13 +14,13 @@ from loguru import logger
 
 from ranker.data import partitions
 from ranker.nn.config import load_nn_config
-from ranker.nn.data import die_with_parent, prepare_partition_caches
+from ranker.nn.data import die_with_parent, prepare_partition_caches, single_threaded_workers
 
 
 def prepare_split(split, history_length: int, feature_groups: list[str], counters, workers: int) -> int:
     """Fill the caches of every partition of `split`; returns how many cache entries were created."""
     files = partitions(split)
-    os.environ["POLARS_MAX_THREADS"] = "1"  # read by the spawned workers: one core each
+    single_threaded_workers()
     created, started = 0, time.perf_counter()
     with ProcessPoolExecutor(workers, mp_context=get_context("spawn"), initializer=die_with_parent) as pool:
         futures = {pool.submit(prepare_partition_caches, split, f, history_length, list(feature_groups), counters): f

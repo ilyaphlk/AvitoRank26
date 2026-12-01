@@ -215,6 +215,16 @@ def prepare_partition_caches(split: SplitConfig, path: Path, history_length: int
     return missing
 
 
+SINGLE_THREAD_ENV = {name: "1" for name in ("POLARS_MAX_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                                             "MKL_NUM_THREADS")}
+
+
+def single_threaded_workers() -> None:
+    """Make processes spawned from now on use one core each: without it, every worker started a full set of
+    BLAS/OpenMP threads (40 per worker, 1200 threads on a 32-core machine)."""
+    os.environ.update(SINGLE_THREAD_ENV)
+
+
 def die_with_parent() -> None:
     """Worker initializer: the kernel kills this process when its parent dies (Linux), so a crashed or OOM-killed
     trainer leaves no orphan workers writing untracked caches."""
@@ -232,7 +242,7 @@ class Prefetcher:
                  counters: CountersConfig | None, workers: int):
         self.args = (split, history_length, list(feature_groups), counters)
         self.root = resolve(split.cache_dir).resolve()
-        os.environ["POLARS_MAX_THREADS"] = "1"  # read by the spawned workers: one core each
+        single_threaded_workers()
         self.pool = ProcessPoolExecutor(workers, mp_context=get_context("spawn"), initializer=die_with_parent)
         self.pending: dict[Path, Future] = {}
         self.created: dict[Path, list[Path]] = {}
